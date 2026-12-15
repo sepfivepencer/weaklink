@@ -9,6 +9,7 @@
 //! 10%-loss run is reproducible bit-for-bit from a seed. quinn and many
 //! other QUIC stacks are built this way.
 
+use crate::cc::{self, CcAlgo, CongestionController, LossClassifier, RateSample};
 use crate::packet::{AckFrame, DecodeError, Frame, Frames, Header, PacketType, MAX_DATAGRAM};
 use crate::rangeset::RangeSet;
 use crate::rtt::RttEstimator;
@@ -18,15 +19,21 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+/// Reordering threshold never grows past this many packets.
+const MAX_REORDER_THRESHOLD: u64 = 64;
+
 /// Upper bound for the probe timeout after backoff.
 const MAX_PTO: Duration = Duration::from_secs(5);
 
 /// Tunables. The defaults are deliberately simple for Stage 1.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Fixed sending window, in packets. Stage 2 replaces this with
-    /// real congestion control (Reno / CUBIC / BBR).
-    pub window_packets: usize,
+    /// Congestion control algorithm.
+    pub cc: CcAlgo,
+    /// Reno/CUBIC: back off only a little when a loss looks random.
+    pub loss_tolerant: bool,
+    /// Spread packets out over the RTT instead of sending bursts.
+    pub pacing: bool,
     /// Flow-control window: how many bytes we let the peer send beyond
     /// what our application has read.
     pub recv_window: u64,
@@ -46,7 +53,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            window_packets: 128,
+            cc: CcAlgo::Bbr,
+            loss_tolerant: true,
+            pacing: true,
             recv_window: 4 << 20,
             send_buffer: 4 << 20,
             max_ack_delay: Duration::from_millis(5),
@@ -96,6 +105,16 @@ pub struct Stats {
     pub stream_bytes_retransmitted: u64,
     pub pto_count: u64,
     pub acks_sent: u64,
+    /// Losses that started a recovery period (window reduction).
+    pub congestion_events: u64,
+    /// ...of which the classifier called random.
+    pub random_loss_events: u64,
+    /// Packets declared lost that later turned out to have arrived.
+    pub spurious_losses: u64,
+    /// Current congestion window, bytes.
+    pub cwnd: u64,
+    /// Current reordering threshold (packets).
+    pub reorder_threshold: u64,
 }
 
 /// What we remember about each packet until it is acked or lost.
@@ -107,6 +126,14 @@ struct SentPacket {
     stream: Option<(Range<u64>, bool)>,
     hello: bool,
     max_data: bool,
+    // --- delivery-rate sampling (for BBR) ---
+    /// Total bytes delivered when this packet was sent.
+    delivered: u64,
+    /// When `delivered` was last updated, as of sending.
+    delivered_time: Instant,
+    /// Send time of the newest acked packet when this one was sent.
+    first_sent_time: Instant,
+    app_limited: bool,
 }
 
 pub enum ReadResult {
@@ -136,6 +163,22 @@ pub struct Connection {
     pto_count: u32,
     probes_pending: u32,
     rtt: RttEstimator,
+    cc: Box<dyn CongestionController>,
+    classifier: LossClassifier,
+    /// Losses of packets sent before this instant belong to the current
+    /// recovery period and do not shrink the window again.
+    recovery_start: Option<Instant>,
+    delivered: u64,
+    delivered_time: Instant,
+    first_sent_time: Instant,
+    app_limited_until: u64,
+    /// Pacer: token bucket in bytes.
+    pacer_tokens: f64,
+    pacer_last: Instant,
+    pacer_wakeup: Option<Instant>,
+    /// Recently declared-lost packet numbers, to spot spurious losses.
+    lost_recent: BTreeMap<u64, ()>,
+    packet_threshold: u64,
     send: SendStream,
     need_hello: bool,
     /// The peer acknowledged a packet carrying our HELLO.
@@ -192,6 +235,18 @@ impl Connection {
             pto_count: 0,
             probes_pending: 0,
             rtt: RttEstimator::default(),
+            cc: cc::new_controller(cfg.cc, cfg.loss_tolerant),
+            classifier: LossClassifier::default(),
+            recovery_start: None,
+            delivered: 0,
+            delivered_time: now,
+            first_sent_time: now,
+            app_limited_until: 0,
+            pacer_tokens: (10 * MAX_DATAGRAM) as f64,
+            pacer_last: now,
+            pacer_wakeup: None,
+            lost_recent: BTreeMap::new(),
+            packet_threshold: cfg.packet_threshold,
             send: SendStream::new(cfg.send_buffer),
             need_hello: false,
             hello_acked: false,
@@ -224,8 +279,15 @@ impl Connection {
     pub fn peer(&self) -> SocketAddr {
         self.peer
     }
-    pub fn stats(&self) -> &Stats {
-        &self.stats
+    pub fn stats(&self) -> Stats {
+        let mut s = self.stats.clone();
+        s.cwnd = self.cc.window() as u64;
+        s.reorder_threshold = self.packet_threshold;
+        s
+    }
+
+    pub fn cc_name(&self) -> &'static str {
+        self.cc.name()
     }
     pub fn rtt(&self) -> &RttEstimator {
         &self.rtt
@@ -412,6 +474,16 @@ impl Connection {
             for pn in pns {
                 newly_acked.push((pn, self.sent.remove(&pn).unwrap()));
             }
+            // Did the peer get a packet we already declared lost? Then the
+            // network reordered, not dropped: be more patient next time
+            // (RFC 9002 §6.1.1 lets the threshold adapt).
+            let spurious: Vec<u64> = self.lost_recent.range(lo..=hi).map(|(&pn, _)| pn).collect();
+            for pn in spurious {
+                self.lost_recent.remove(&pn);
+                self.stats.spurious_losses += 1;
+                let gap = self.largest_acked.unwrap_or(pn).saturating_sub(pn) + 1;
+                self.packet_threshold = self.packet_threshold.max(gap).min(MAX_REORDER_THRESHOLD);
+            }
         }
         if newly_acked.is_empty() {
             return;
@@ -433,10 +505,40 @@ impl Connection {
             }
         }
 
-        for (_, p) in newly_acked {
-            if p.ack_eliciting {
-                self.bytes_in_flight -= p.size;
+        let mut acked_bytes = 0;
+        let mut rate_sample: Option<RateSample> = None;
+        let mut newest_sent: Option<Instant> = None;
+        for (_, p) in &newly_acked {
+            if !p.ack_eliciting {
+                continue;
             }
+            self.bytes_in_flight -= p.size;
+            acked_bytes += p.size;
+            self.delivered += p.size as u64;
+            self.delivered_time = now;
+            // Delivery rate = data delivered between this packet's send and
+            // its ACK, over the longer of the send and ACK intervals
+            // (draft-cheng-iccrg-delivery-rate-estimation).
+            let send_elapsed = p.time_sent.saturating_duration_since(p.first_sent_time);
+            let ack_elapsed = now.saturating_duration_since(p.delivered_time);
+            let interval = send_elapsed.max(ack_elapsed).as_secs_f64();
+            if interval > 0.0 && newest_sent.is_none_or(|t| p.time_sent >= t) {
+                newest_sent = Some(p.time_sent);
+                rate_sample = Some(RateSample {
+                    delivery_rate: (self.delivered - p.delivered) as f64 / interval,
+                    prior_delivered: p.delivered,
+                    app_limited: p.app_limited,
+                });
+            }
+        }
+        if let Some(t) = newest_sent {
+            self.first_sent_time = t;
+        }
+        if acked_bytes > 0 {
+            self.cc
+                .on_ack(now, acked_bytes, self.delivered, rate_sample, &self.rtt);
+        }
+        for (_, p) in newly_acked {
             if let Some((r, fin)) = p.stream {
                 self.send.on_acked(r, fin);
             }
@@ -461,7 +563,7 @@ impl Connection {
         let mut lost = Vec::new();
         for (&pn, p) in self.sent.range(..largest_acked) {
             let too_old = now.saturating_duration_since(p.time_sent) >= loss_delay;
-            let too_far = largest_acked >= pn + self.cfg.packet_threshold;
+            let too_far = largest_acked >= pn + self.packet_threshold;
             if too_old || too_far {
                 lost.push(pn);
             } else {
@@ -469,9 +571,30 @@ impl Connection {
                 self.loss_time = Some(self.loss_time.map_or(t, |l| l.min(t)));
             }
         }
+        let mut newest_lost: Option<Instant> = None;
         for pn in lost {
             let p = self.sent.remove(&pn).unwrap();
+            if p.ack_eliciting {
+                newest_lost = Some(newest_lost.map_or(p.time_sent, |t| t.max(p.time_sent)));
+            }
+            self.lost_recent.insert(pn, ());
             self.on_packet_lost(p);
+        }
+        while self.lost_recent.len() > 4096 {
+            self.lost_recent.pop_first();
+        }
+        // One window reduction per round trip: losses of packets sent before
+        // the current recovery period started are part of the same event.
+        if let Some(t) = newest_lost {
+            if self.recovery_start.is_none_or(|r| t > r) {
+                self.recovery_start = Some(now);
+                let random = self.classifier.is_random(self.cc.window(), &self.rtt);
+                self.stats.congestion_events += 1;
+                if random {
+                    self.stats.random_loss_events += 1;
+                }
+                self.cc.on_congestion_event(now, random, &self.rtt);
+            }
         }
     }
 
@@ -526,7 +649,7 @@ impl Connection {
         }
         let idle = Some(self.last_rx + self.cfg.idle_timeout);
         let recovery = self.loss_time.or_else(|| self.pto_deadline());
-        [idle, recovery, self.ack_deadline]
+        [idle, recovery, self.ack_deadline, self.pacer_wakeup]
             .into_iter()
             .flatten()
             .min()
@@ -555,6 +678,10 @@ impl Connection {
             // the timeout (exponential backoff).
             self.pto_count += 1;
             self.stats.pto_count += 1;
+            if self.pto_count == 3 {
+                // Persistent congestion: no ACK for several timeouts.
+                self.cc.on_persistent_congestion();
+            }
             self.probes_pending = 2;
             if !self.hello_acked {
                 self.need_hello = true;
@@ -563,6 +690,31 @@ impl Connection {
         if self.ack_deadline.is_some_and(|t| now >= t) {
             self.ack_now = true;
         }
+        if self.pacer_wakeup.is_some_and(|t| now >= t) {
+            self.pacer_wakeup = None;
+        }
+    }
+
+    /// Token-bucket pacer. Returns true if a full packet may go out now;
+    /// otherwise arms `pacer_wakeup` for when it can.
+    fn pacer_allows(&mut self, now: Instant) -> bool {
+        if !self.cfg.pacing {
+            return true;
+        }
+        let rate = self.cc.pacing_rate(&self.rtt).max(1.0);
+        // Allow small bursts: timers only fire about once per millisecond.
+        let cap = (rate * 0.002).max((10 * MAX_DATAGRAM) as f64);
+        let dt = now.saturating_duration_since(self.pacer_last).as_secs_f64();
+        self.pacer_tokens = (self.pacer_tokens + rate * dt).min(cap);
+        self.pacer_last = now;
+        if self.pacer_tokens >= MAX_DATAGRAM as f64 {
+            return true;
+        }
+        let wait = (MAX_DATAGRAM as f64 - self.pacer_tokens) / rate;
+        // At least 1 us, or float rounding could make us wake at `now` forever.
+        let wait = Duration::from_secs_f64(wait).max(Duration::from_micros(1));
+        self.pacer_wakeup = Some(now + wait);
+        false
     }
 
     // ------------------------------------------------------------------
@@ -584,15 +736,24 @@ impl Connection {
 
         let established = self.state == State::Established;
         let is_probe = self.probes_pending > 0;
-        let window = self.cfg.window_packets * MAX_DATAGRAM;
+        let window = self.cc.window();
         let window_open = self.bytes_in_flight + MAX_DATAGRAM <= window;
 
         if is_probe && established && !self.send.has_retransmit() {
             // Re-send the oldest outstanding data as the probe, if any.
             self.send.requeue_oldest(MAX_DATAGRAM);
         }
-        let can_send_data = established && (window_open || is_probe) && self.send.has_pending();
-        let has_data = can_send_data && self.send_would_produce();
+        let mut can_send_data = established && (window_open || is_probe) && self.send.has_pending();
+        let mut has_data = can_send_data && self.send_would_produce();
+        if has_data && !is_probe && !self.pacer_allows(now) {
+            can_send_data = false;
+            has_data = false;
+        }
+        if established && window_open && !self.send.has_pending() {
+            // Nothing to send although the window is open: rate samples
+            // taken now say more about the app than about the network.
+            self.app_limited_until = self.delivered + self.bytes_in_flight as u64;
+        }
         let send_max_data = established && self.max_data_pending;
 
         if !(send_ack || self.need_hello || has_data || send_max_data || is_probe) {
@@ -621,6 +782,10 @@ impl Connection {
             stream: None,
             hello: false,
             max_data: false,
+            delivered: self.delivered,
+            delivered_time: self.delivered_time,
+            first_sent_time: self.first_sent_time,
+            app_limited: self.delivered < self.app_limited_until,
         };
 
         // ACK: send one if owed, and piggyback one on every ack-eliciting
@@ -674,6 +839,16 @@ impl Connection {
         self.stats.packets_sent += 1;
         self.stats.bytes_sent += out.len() as u64;
         if sp.ack_eliciting {
+            if self.cfg.pacing {
+                self.pacer_tokens -= sp.size as f64;
+            }
+            if self.bytes_in_flight == 0 {
+                // Restarting after idle: rate samples start fresh.
+                self.first_sent_time = now;
+                self.delivered_time = now;
+                sp.first_sent_time = now;
+                sp.delivered_time = now;
+            }
             self.bytes_in_flight += sp.size;
             self.time_of_last_ack_eliciting = Some(now);
             self.sent.insert(pn, sp);

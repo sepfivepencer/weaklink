@@ -7,6 +7,7 @@
 //!
 //! See `docs/stage1-concepts.md` for a walk-through of the ideas.
 
+pub mod cc;
 pub mod conn;
 pub mod endpoint;
 pub mod packet;
@@ -15,5 +16,6 @@ pub mod rtt;
 pub mod stream;
 pub mod varint;
 
+pub use cc::CcAlgo;
 pub use conn::{CloseReason, Config, Connection, ReadResult, Stats};
 pub use endpoint::{WlListener, WlStream};
