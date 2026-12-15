@@ -8,6 +8,8 @@
 //! wl-bench client --addr 1.2.3.4:9000 --tcp cubic --secs 10
 //! ```
 
+#[cfg(target_os = "linux")]
+mod epoll_loop;
 mod sim;
 
 use anyhow::Context;
@@ -38,15 +40,31 @@ struct CcOpts {
     /// Forward error correction: off, adaptive, or K,M (e.g. 16,4).
     #[arg(long, default_value = "adaptive")]
     fec: String,
+    /// Encrypt with Noise NK (in-process benchmarks only: cpu, loopback).
+    #[arg(long)]
+    encrypt: bool,
 }
 
 impl CcOpts {
     fn config(&self) -> Config {
+        let keys = if self.encrypt {
+            static K: std::sync::OnceLock<([u8; 32], [u8; 32])> = std::sync::OnceLock::new();
+            let (sk, pk) = *K.get_or_init(weaklink::crypto::generate_keypair);
+            (Some(sk), Some(pk))
+        } else {
+            (None, None)
+        };
+        self.config_with(keys)
+    }
+
+    fn config_with(&self, keys: (Option<[u8; 32]>, Option<[u8; 32]>)) -> Config {
         Config {
             cc: self.cc,
             loss_tolerant: !self.no_loss_tolerant,
             pacing: !self.no_pacing,
             fec: parse_fec(&self.fec),
+            server_private_key: keys.0,
+            server_public_key: keys.1,
             ..Config::default()
         }
     }
@@ -105,6 +123,23 @@ enum Cmd {
         /// Comma-separated loss percentages.
         #[arg(long, default_value = "0,0.1,0.5,1,2,5,10,15,20")]
         losses: String,
+    },
+    /// Protocol CPU cost: two connections in memory, perfect link, no sockets.
+    Cpu {
+        #[arg(long, default_value_t = 1024)]
+        mb: u64,
+        #[command(flatten)]
+        cc: CcOpts,
+    },
+    /// Real UDP over 127.0.0.1 inside one process: client + server.
+    Loopback {
+        #[arg(long, default_value_t = 5)]
+        secs: u64,
+        /// Event loop: tokio (async runtime) or epoll (hand-written, Linux).
+        #[arg(long, default_value = "tokio")]
+        io: String,
+        #[command(flatten)]
+        cc: CcOpts,
     },
     /// Sink for `client`: accepts WeakLink on UDP and TCP on the same port.
     Serve {
@@ -176,6 +211,59 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Cmd::Cpu { mb, cc } => {
+            let t0 = Instant::now();
+            let mut c = cc.config();
+            c.pacing = false;
+            let cpu0 = cpu_time();
+            let r = sim::run(
+                mb << 20,
+                LinkConfig::default(),
+                LinkConfig::default(),
+                c,
+                Duration::from_secs(3600),
+            );
+            let wall = t0.elapsed().as_secs_f64();
+            let cpu = cpu_time() - cpu0;
+            println!(
+                "cpu: moved {} MiB through two in-memory connections in {wall:.2}s wall, {cpu:.2}s cpu \
+                 => {:.2} Gbit/s per core, {:.0} kpps (sender packets)",
+                mb,
+                (mb << 20) as f64 * 8.0 / cpu / 1e9,
+                r.stats.packets_sent as f64 / cpu / 1e3
+            );
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Loopback { secs, cc, io } if io == "epoll" => {
+            let cpu0 = cpu_time();
+            let (mbit, _) = epoll_loop::loopback(cc.config(), secs)?;
+            let cpu = cpu_time() - cpu0;
+            println!(
+                "loopback (epoll): {mbit:.0} Mbit/s ({:.2} Gbit/s), process cpu {cpu:.2}s for {secs}s",
+                mbit / 1e3
+            );
+        }
+        Cmd::Loopback { secs, cc, .. } => {
+            let mut l = WlListener::bind_with("127.0.0.1:0".parse().unwrap(), cc.config()).await?;
+            let addr = l.local_addr()?;
+            tokio::spawn(async move {
+                let mut s = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 1 << 20];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                s.closed().await;
+            });
+            let cpu0 = cpu_time();
+            let mbit = wl_client(addr, cc.config(), Duration::from_secs(secs)).await?;
+            let cpu = cpu_time() - cpu0;
+            println!(
+                "loopback: {mbit:.0} Mbit/s ({:.2} Gbit/s), process cpu {cpu:.2}s for {secs}s",
+                mbit / 1e3
+            );
+        }
         Cmd::Serve { listen } => serve(listen).await?,
         Cmd::Client {
             addr,
@@ -229,6 +317,14 @@ impl Label for Config {
             base
         }
     }
+}
+
+/// User + system CPU seconds used by this process so far.
+fn cpu_time() -> f64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
+    t(ru.ru_utime) + t(ru.ru_stime)
 }
 
 async fn serve(listen: SocketAddr) -> anyhow::Result<()> {
