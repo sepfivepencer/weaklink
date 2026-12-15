@@ -37,7 +37,21 @@ fn earliest(ts: impl IntoIterator<Item = Option<Instant>>) -> Option<Instant> {
 
 /// Send `data` from client to server through `up` / `down` links.
 fn transfer(data: &[u8], up: LinkConfig, down: LinkConfig, cfg: Config) -> Outcome {
-    let caddr: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+    transfer_ext(data, up, down, cfg, None)
+}
+
+/// Like `transfer`, but at `migrate_at` the client moves to a new address
+/// ("Wi-Fi -> 4G"): from then on its packets come from 10.9.9.9:6000 and
+/// anything the server sends to the old address is lost.
+fn transfer_ext(
+    data: &[u8],
+    up: LinkConfig,
+    down: LinkConfig,
+    cfg: Config,
+    migrate_at: Option<Duration>,
+) -> Outcome {
+    let old_caddr: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+    let new_caddr: SocketAddr = "10.9.9.9:6000".parse().unwrap();
     let saddr: SocketAddr = "10.0.0.2:9000".parse().unwrap();
     let t0 = Instant::now();
     let mut now = t0;
@@ -51,6 +65,10 @@ fn transfer(data: &[u8], up: LinkConfig, down: LinkConfig, cfg: Config) -> Outco
     let mut server_done = false;
 
     for _step in 0..5_000_000 {
+        let caddr = match migrate_at {
+            Some(m) if now - t0 >= m => new_caddr,
+            _ => old_caddr,
+        };
         // Application on the client: keep the send buffer full.
         if client.is_established() && written < data.len() {
             written += client.write(&data[written..]);
@@ -82,12 +100,14 @@ fn transfer(data: &[u8], up: LinkConfig, down: LinkConfig, cfg: Config) -> Outco
         }
 
         // Network: transmit what each side wants to send.
-        while let Some(p) = client.poll_transmit(now) {
-            up.send(now, p);
+        while let Some(t) = client.poll_transmit(now) {
+            up.send(now, t.data);
         }
         if let Some(s) = server.as_mut() {
-            while let Some(p) = s.poll_transmit(now) {
-                down.send(now, p);
+            while let Some(t) = s.poll_transmit(now) {
+                if t.dest == caddr {
+                    down.send(now, t.data);
+                }
             }
         }
         // Deliver arrivals.
@@ -369,4 +389,18 @@ fn adaptive_fec_follows_loss_report() {
     );
     assert!(lossy.client.fec_repair_sent > 0);
     assert!(lossy.server.fec_recovered > 0);
+}
+
+#[test]
+fn survives_wifi_to_4g_switch() {
+    let data = payload(4 << 20);
+    let o = transfer_ext(
+        &data,
+        link(0.02, 20, 61),
+        link(0.02, 20, 62),
+        Config::default(),
+        Some(Duration::from_millis(300)),
+    );
+    check(&data, &o, "migration at 300 ms");
+    assert_eq!(o.server.migrations, 1);
 }

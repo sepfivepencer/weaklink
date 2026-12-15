@@ -57,12 +57,12 @@ pub fn run(
         if finished && client.send_complete() {
             break;
         }
-        while let Some(p) = client.poll_transmit(now) {
-            up.send(now, p);
+        while let Some(t) = client.poll_transmit(now) {
+            up.send(now, t.data);
         }
         if let Some(s) = server.as_mut() {
-            while let Some(p) = s.poll_transmit(now) {
-                down.send(now, p);
+            while let Some(t) = s.poll_transmit(now) {
+                down.send(now, t.data);
             }
         }
         let mut delivered = false;

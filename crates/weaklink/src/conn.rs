@@ -140,6 +140,30 @@ pub struct Stats {
     pub peer_loss: f64,
     /// Current repair packets per block (0 = FEC idle).
     pub fec_m: u64,
+    /// Times the peer's address changed and was validated.
+    pub migrations: u64,
+}
+
+/// A datagram to send, and where to.
+#[derive(Debug)]
+pub struct Transmit {
+    pub dest: SocketAddr,
+    pub data: Vec<u8>,
+}
+
+/// A new peer address we are validating (connection migration).
+#[derive(Debug, Clone)]
+struct PendingPath {
+    addr: SocketAddr,
+    token: [u8; 8],
+    last_sent: Option<Instant>,
+    tries: u32,
+}
+
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).expect("OS random number generator");
+    b
 }
 
 /// What we remember about each packet until it is acked or lost.
@@ -219,6 +243,10 @@ pub struct Connection {
     loss_ewma: Option<f64>,
     loss_report_pending: bool,
     send: SendStream,
+    pending_path: Option<PendingPath>,
+    path_responses: std::collections::VecDeque<(SocketAddr, [u8; 8])>,
+    /// Destination override for the datagram being built.
+    transmit_dest: Option<SocketAddr>,
     need_hello: bool,
     /// The peer acknowledged a packet carrying our HELLO.
     hello_acked: bool,
@@ -240,6 +268,16 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// The client moved to a new local address (e.g. a new socket after a
+    /// Wi-Fi -> 4G switch). Nothing to do in the state machine itself: the
+    /// server will see packets from the new address and validate it. We just
+    /// make sure something goes out soon so it notices.
+    pub fn on_local_rebind(&mut self) {
+        if self.is_established() {
+            self.probes_pending = self.probes_pending.max(1);
+        }
+    }
+
     pub fn new_client(conn_id: u64, peer: SocketAddr, now: Instant, cfg: Config) -> Self {
         let mut c = Self::new(Side::Client, conn_id, peer, now, cfg);
         c.need_hello = true;
@@ -297,6 +335,9 @@ impl Connection {
             loss_ewma: None,
             loss_report_pending: false,
             send: SendStream::new(cfg.send_buffer),
+            pending_path: None,
+            path_responses: Default::default(),
+            transmit_dest: None,
             need_hello: false,
             hello_acked: false,
             peer_max_data: 0,
@@ -462,8 +503,9 @@ impl Connection {
         }
         self.stats.packets_received += 1;
         self.last_rx = now;
-        // Stage 3 adds path validation before trusting a new address.
-        self.peer = from;
+        if self.state == State::Handshaking && self.side == Side::Server {
+            self.peer = from;
+        }
         self.note_raw_rx(hdr.pn);
 
         let payload = buf;
@@ -477,14 +519,66 @@ impl Connection {
             }
             return;
         }
-        if !self.process_payload(now, hdr.pn, payload) {
+        if !self.process_payload(now, from, hdr.pn, payload) {
             return;
         }
+        self.on_packet_from(from);
         if self.fec_seen {
             for (pn, p) in self.fec_dec.on_source(hdr.pn, payload) {
                 self.process_recovered(now, pn, &p);
             }
         }
+    }
+
+    /// A valid packet arrived from `from`. If that is not the address we
+    /// send to, the peer may have moved (Wi-Fi -> 4G, or a NAT rebinding).
+    ///
+    /// We do not switch right away: anyone can spoof a source address, and
+    /// blindly following it would let an attacker redirect our traffic at
+    /// a victim. Instead we send a PATH_CHALLENGE with 8 random bytes to the
+    /// new address and switch only when the matching PATH_RESPONSE comes
+    /// back (RFC 9000 §9).
+    fn on_packet_from(&mut self, from: SocketAddr) {
+        if from == self.peer || self.state != State::Established {
+            return;
+        }
+        if self.pending_path.as_ref().is_some_and(|p| p.addr == from) {
+            return;
+        }
+        self.pending_path = Some(PendingPath {
+            addr: from,
+            token: random_bytes(),
+            last_sent: None,
+            tries: 0,
+        });
+    }
+
+    fn on_path_response(&mut self, token: [u8; 8]) {
+        let Some(p) = self.pending_path.as_ref() else {
+            return;
+        };
+        if p.token != token {
+            return;
+        }
+        let new = p.addr;
+        self.pending_path = None;
+        if new.ip() != self.peer.ip() {
+            // A different network: its bandwidth and RTT have nothing to do
+            // with the old one, so start congestion control afresh.
+            // (Only the port changed = NAT rebinding: keep the state.)
+            self.cc = cc::new_controller(self.cfg.cc, self.cfg.loss_tolerant);
+            self.rtt = RttEstimator::default();
+        }
+        self.peer = new;
+        self.stats.migrations += 1;
+    }
+
+    fn challenge_due(&self, now: Instant) -> Option<Instant> {
+        let p = self.pending_path.as_ref()?;
+        Some(match p.last_sent {
+            None => now,
+            Some(t) => t + self.rtt.pto_base(self.cfg.max_ack_delay),
+        })
     }
 
     /// A packet rebuilt by FEC: handle it exactly as if it had arrived.
@@ -493,7 +587,8 @@ impl Connection {
             return;
         }
         self.stats.fec_recovered += 1;
-        self.process_payload(now, pn, payload);
+        let peer = self.peer;
+        self.process_payload(now, peer, pn, payload);
     }
 
     /// Receiver-side loss estimate: per window of 128 packet numbers, how
@@ -533,7 +628,7 @@ impl Connection {
 
     /// Process the frames of one packet. Returns false if the packet was
     /// malformed or ended the connection.
-    fn process_payload(&mut self, now: Instant, pn: u64, payload: &[u8]) -> bool {
+    fn process_payload(&mut self, now: Instant, from: SocketAddr, pn: u64, payload: &[u8]) -> bool {
         // Parse every frame first so a malformed packet changes nothing.
         let frames: Result<Vec<Frame>, DecodeError> = Frames::new(payload).collect();
         let Ok(frames) = frames else {
@@ -565,6 +660,13 @@ impl Connection {
                 Frame::Ack(ack) => self.on_ack(now, &ack),
                 Frame::MaxData(m) => self.peer_max_data = self.peer_max_data.max(m),
                 Frame::LossReport(permille) => self.peer_loss = permille as f64 / 1000.0,
+                Frame::PathChallenge(token) => {
+                    // Answer on the path the challenge came from.
+                    if self.path_responses.len() < 8 {
+                        self.path_responses.push_back((from, token));
+                    }
+                }
+                Frame::PathResponse(token) => self.on_path_response(token),
                 Frame::Stream { offset, fin, data } => {
                     let end = offset + data.len() as u64;
                     if end > self.local_max_data {
@@ -793,10 +895,20 @@ impl Connection {
         }
         let idle = Some(self.last_rx + self.cfg.idle_timeout);
         let recovery = self.loss_time.or_else(|| self.pto_deadline());
-        [idle, recovery, self.ack_deadline, self.pacer_wakeup]
-            .into_iter()
-            .flatten()
-            .min()
+        let challenge = self.pending_path.as_ref().map(|p| match p.last_sent {
+            None => self.last_rx,
+            Some(t) => t + self.rtt.pto_base(self.cfg.max_ack_delay),
+        });
+        [
+            idle,
+            recovery,
+            self.ack_deadline,
+            self.pacer_wakeup,
+            challenge,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
@@ -866,7 +978,16 @@ impl Connection {
     // ------------------------------------------------------------------
 
     /// Build the next datagram to send, if any.
-    pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+    pub fn poll_transmit(&mut self, now: Instant) -> Option<Transmit> {
+        let peer = self.peer;
+        let data = self.poll_transmit_inner(now)?;
+        if let Some(dest) = self.transmit_dest.take() {
+            return Some(Transmit { dest, data });
+        }
+        Some(Transmit { dest: peer, data })
+    }
+
+    fn poll_transmit_inner(&mut self, now: Instant) -> Option<Vec<u8>> {
         match self.state {
             State::Closed => return None,
             State::Closing { .. } => {
@@ -878,6 +999,23 @@ impl Connection {
         let established = self.state == State::Established;
         let (fec_k, fec_m) = self.fec_params();
         if established {
+            // Path validation traffic goes to the address being tested.
+            if let Some((addr, token)) = self.path_responses.pop_front() {
+                self.transmit_dest = Some(addr);
+                return Some(self.build_path_frame(Frame::PathResponse(token)));
+            }
+            if self.challenge_due(now).is_some_and(|t| t <= now) {
+                let p = self.pending_path.as_mut().unwrap();
+                p.tries += 1;
+                if p.tries > 5 {
+                    self.pending_path = None; // address never answered
+                } else {
+                    p.last_sent = Some(now);
+                    let (addr, token) = (p.addr, p.token);
+                    self.transmit_dest = Some(addr);
+                    return Some(self.build_path_frame(Frame::PathChallenge(token)));
+                }
+            }
             // Repair packets go out right after the block they protect.
             if let Some(body) = self.repair_queue.pop_front() {
                 return Some(self.build_repair(body));
@@ -1066,6 +1204,22 @@ impl Connection {
         self.ack_deadline = None;
         self.ack_now = false;
         self.stats.acks_sent += 1;
+    }
+
+    fn build_path_frame(&mut self, f: Frame) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        let pn = self.next_pn;
+        self.next_pn += 1;
+        Header {
+            ty: PacketType::Data,
+            conn_id: self.conn_id,
+            pn,
+        }
+        .encode(&mut out);
+        f.encode(&mut out);
+        self.stats.packets_sent += 1;
+        self.stats.bytes_sent += out.len() as u64;
+        out
     }
 
     fn build_repair(&mut self, body: Vec<u8>) -> Vec<u8> {

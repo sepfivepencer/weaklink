@@ -133,3 +133,51 @@ async fn udp_direct_bidirectional() {
     assert!(got == payload(300_000));
     assert!(srv.await.unwrap() == payload(500_000));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_migration_mid_transfer() {
+    // The client swaps its UDP socket halfway through, like a phone moving
+    // from Wi-Fi to 4G. The proxy sees a brand-new source address.
+    let mut listener = WlListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let proxy = start_proxy(listener.local_addr().unwrap(), 0.02, 10).await;
+    let server = tokio::spawn(async move {
+        let mut s = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        let mut total = 0;
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        s.write_all(b"ok").await.unwrap();
+        s.finish().await.unwrap();
+        let st = s.stats();
+        s.closed().await;
+        (total, st.migrations)
+    });
+    let data = payload(4 << 20);
+    let mut c = WlStream::connect(proxy).await.unwrap();
+    let before = c.local_addr().unwrap();
+    c.write_all(&data[..1 << 20]).await.unwrap();
+    let after = c.rebind().await.unwrap();
+    assert_ne!(before.port(), after.port());
+    c.write_all(&data[1 << 20..]).await.unwrap();
+    c.finish().await.unwrap();
+    let mut ok = [0u8; 2];
+    let mut got = 0;
+    while got < 2 {
+        got += c.read(&mut ok[got..]).await.unwrap();
+    }
+    while c.read(&mut [0u8; 8]).await.unwrap() > 0 {}
+    c.close().await;
+    let (total, migrations) = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(total, data.len());
+    assert_eq!(migrations, 1);
+}

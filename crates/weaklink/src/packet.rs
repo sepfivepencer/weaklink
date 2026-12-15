@@ -106,6 +106,8 @@ mod frame_type {
     pub const STREAM: u64 = 0x08;
     pub const STREAM_FIN: u64 = 0x09;
     pub const HELLO: u64 = 0x10;
+    pub const PATH_CHALLENGE: u64 = 0x1a;
+    pub const PATH_RESPONSE: u64 = 0x1b;
     pub const LOSS_REPORT: u64 = 0x20;
     pub const CLOSE: u64 = 0x1c;
 }
@@ -150,6 +152,10 @@ pub enum Frame<'a> {
     Close {
         code: u64,
     },
+    /// "Can you hear me at this address?" (RFC 9000 §8.2). 8 random bytes.
+    PathChallenge([u8; 8]),
+    /// Echo of a PATH_CHALLENGE, proving the sender owns the address.
+    PathResponse([u8; 8]),
     /// Receiver's view of the raw packet loss rate, in 1/1000.
     /// Drives the sender's FEC redundancy (Stage 3).
     LossReport(u64),
@@ -194,6 +200,14 @@ impl Frame<'_> {
             Frame::Close { code } => {
                 varint::write(out, frame_type::CLOSE);
                 varint::write(out, *code);
+            }
+            Frame::PathChallenge(d) => {
+                varint::write(out, frame_type::PATH_CHALLENGE);
+                out.extend_from_slice(d);
+            }
+            Frame::PathResponse(d) => {
+                varint::write(out, frame_type::PATH_RESPONSE);
+                out.extend_from_slice(d);
             }
             Frame::LossReport(p) => {
                 varint::write(out, frame_type::LOSS_REPORT);
@@ -319,6 +333,18 @@ fn decode_frame<'a>(buf: &mut &'a [u8]) -> Result<Frame<'a>, DecodeError> {
         frame_type::CLOSE => Frame::Close {
             code: varint::read(buf)?,
         },
+        frame_type::PATH_CHALLENGE | frame_type::PATH_RESPONSE => {
+            if buf.len() < 8 {
+                return Err(DecodeError::Truncated);
+            }
+            let d: [u8; 8] = buf[..8].try_into().unwrap();
+            *buf = &buf[8..];
+            if ty == frame_type::PATH_CHALLENGE {
+                Frame::PathChallenge(d)
+            } else {
+                Frame::PathResponse(d)
+            }
+        }
         frame_type::LOSS_REPORT => Frame::LossReport(varint::read(buf)?.min(1000)),
         other => return Err(DecodeError::BadFrameType(other)),
     })
@@ -364,6 +390,8 @@ mod tests {
             Frame::Ping,
             Frame::Close { code: 7 },
             Frame::LossReport(42),
+            Frame::PathChallenge([1, 2, 3, 4, 5, 6, 7, 8]),
+            Frame::PathResponse([8, 7, 6, 5, 4, 3, 2, 1]),
             Frame::Padding,
         ];
         let mut out = Vec::new();

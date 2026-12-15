@@ -35,7 +35,8 @@ struct ConnShared {
 }
 
 struct EndpointShared {
-    socket: UdpSocket,
+    /// Swappable so a client can move to a new local address (migration).
+    socket: Mutex<Arc<UdpSocket>>,
     conns: Mutex<HashMap<u64, Arc<ConnShared>>>,
     /// Fired by the application after writes/reads so the driver re-polls.
     wake: Notify,
@@ -78,7 +79,7 @@ impl WlStream {
         };
         let socket = UdpSocket::bind(bind).await?;
         let ep = Arc::new(EndpointShared {
-            socket,
+            socket: Mutex::new(Arc::new(socket)),
             conns: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             accepting: AtomicBool::new(false),
@@ -187,6 +188,24 @@ impl WlStream {
         self.cs.conn.lock().unwrap().close_reason().unwrap()
     }
 
+    /// Move this connection to a fresh local UDP socket, as when a phone
+    /// switches from Wi-Fi to 4G. The connection survives because the server
+    /// finds us by connection ID, not by address. Client side only.
+    pub async fn rebind(&mut self) -> io::Result<SocketAddr> {
+        let old = self.ep.socket().local_addr()?;
+        let bind: SocketAddr = if old.is_ipv4() {
+            "0.0.0.0:0".parse().unwrap()
+        } else {
+            "[::]:0".parse().unwrap()
+        };
+        let new = Arc::new(UdpSocket::bind(bind).await?);
+        let addr = new.local_addr()?;
+        *self.ep.socket.lock().unwrap() = new;
+        self.cs.conn.lock().unwrap().on_local_rebind();
+        self.ep.wake.notify_one();
+        Ok(addr)
+    }
+
     pub fn stats(&self) -> Stats {
         self.cs.conn.lock().unwrap().stats().clone()
     }
@@ -200,7 +219,7 @@ impl WlStream {
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.ep.socket.local_addr()
+        self.ep.socket().local_addr()
     }
 }
 
@@ -221,7 +240,7 @@ impl WlListener {
     pub async fn bind_with(addr: SocketAddr, cfg: Config) -> io::Result<WlListener> {
         let socket = UdpSocket::bind(addr).await?;
         let ep = Arc::new(EndpointShared {
-            socket,
+            socket: Mutex::new(Arc::new(socket)),
             conns: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             accepting: AtomicBool::new(true),
@@ -245,7 +264,7 @@ impl WlListener {
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.ep.socket.local_addr()
+        self.ep.socket().local_addr()
     }
 }
 
@@ -253,6 +272,12 @@ impl Drop for WlListener {
     fn drop(&mut self) {
         self.ep.accepting.store(false, Ordering::Relaxed);
         self.ep.wake.notify_one();
+    }
+}
+
+impl EndpointShared {
+    fn socket(&self) -> Arc<UdpSocket> {
+        self.socket.lock().unwrap().clone()
     }
 }
 
@@ -274,6 +299,7 @@ async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnSh
     let mut buf = vec![0u8; 65536];
     let mut out: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
     loop {
+        let socket = ep.socket();
         // 1. Timers + transmit for every connection.
         let now = Instant::now();
         let mut earliest: Option<Instant> = None;
@@ -290,8 +316,8 @@ async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnSh
                 if c.poll_timeout().is_some_and(|t| t <= now) {
                     c.handle_timeout(now);
                 }
-                while let Some(pkt) = c.poll_transmit(now) {
-                    out.push((pkt, c.peer()));
+                while let Some(t) = c.poll_transmit(now) {
+                    out.push((t.data, t.dest));
                 }
                 if let Some(t) = c.poll_timeout() {
                     earliest = Some(earliest.map_or(t, |e| e.min(t)));
@@ -304,7 +330,7 @@ async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnSh
         }
         for (pkt, addr) in out.drain(..) {
             // A failed send is just a lost packet; recovery handles it.
-            let _ = ep.socket.send_to(&pkt, addr).await;
+            let _ = socket.send_to(&pkt, addr).await;
         }
 
         let empty = ep.conns.lock().unwrap().is_empty();
@@ -320,13 +346,13 @@ async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnSh
             }
         };
         tokio::select! {
-            r = ep.socket.recv_from(&mut buf) => {
+            r = socket.recv_from(&mut buf) => {
                 if let Ok((n, from)) = r {
                     handle_incoming(&ep, &incoming, &buf[..n], from);
                 }
                 // Drain whatever else is already queued before sending.
                 for _ in 0..64 {
-                    match ep.socket.try_recv_from(&mut buf) {
+                    match socket.try_recv_from(&mut buf) {
                         Ok((n, from)) => handle_incoming(&ep, &incoming, &buf[..n], from),
                         Err(_) => break,
                     }
