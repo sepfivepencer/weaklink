@@ -70,7 +70,11 @@ pub async fn run(o: &CheckOpts) -> Report {
                         ms(sys.took)
                     ),
                 );
-                if a.iter().all(dns::is_private) && !host.ends_with(".local") {
+                if a.iter().all(dns::is_private)
+                    && !host.ends_with(".local")
+                    && host.parse::<std::net::IpAddr>().is_err()
+                    && host != "localhost"
+                {
                     sec.add(Level::Warn, "only private addresses came back: a captive portal (hotel/campus login page) or a hijacking resolver");
                     advice.push((Level::Warn, "Open a web browser and finish any network login page, then run wl-doctor again.".into()));
                 }
