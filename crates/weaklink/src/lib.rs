@@ -1,0 +1,19 @@
+//! # WeakLink
+//!
+//! A reliable byte stream over UDP, designed for lossy links.
+//!
+//! * [`conn::Connection`] is the protocol state machine (no I/O, no clock).
+//! * [`endpoint`] drives it on a tokio UDP socket: [`WlStream`] and [`WlListener`].
+//!
+//! See `docs/stage1-concepts.md` for a walk-through of the ideas.
+
+pub mod conn;
+pub mod endpoint;
+pub mod packet;
+pub mod rangeset;
+pub mod rtt;
+pub mod stream;
+pub mod varint;
+
+pub use conn::{CloseReason, Config, Connection, ReadResult, Stats};
+pub use endpoint::{WlListener, WlStream};
