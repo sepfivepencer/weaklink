@@ -10,6 +10,7 @@
 //! other QUIC stacks are built this way.
 
 use crate::cc::{self, CcAlgo, CongestionController, LossClassifier, RateSample};
+use crate::crypto::{self, CryptoState};
 use crate::fec::{self, FecDecoder, FecEncoder};
 use crate::packet::{AckFrame, DecodeError, Frame, Frames, Header, PacketType, MAX_DATAGRAM};
 use crate::rangeset::RangeSet;
@@ -50,6 +51,10 @@ pub struct Config {
     pub pacing: bool,
     /// Forward error correction.
     pub fec: FecMode,
+    /// Server: its Noise static private key. `None` = no encryption.
+    pub server_private_key: Option<[u8; 32]>,
+    /// Client: the server's pinned public key. `None` = no encryption.
+    pub server_public_key: Option<[u8; 32]>,
     /// Flow-control window: how many bytes we let the peer send beyond
     /// what our application has read.
     pub recv_window: u64,
@@ -73,6 +78,8 @@ impl Default for Config {
             loss_tolerant: true,
             pacing: true,
             fec: FecMode::Adaptive,
+            server_private_key: None,
+            server_public_key: None,
             recv_window: 4 << 20,
             send_buffer: 4 << 20,
             max_ack_delay: Duration::from_millis(5),
@@ -248,6 +255,11 @@ pub struct Connection {
     /// Destination override for the datagram being built.
     transmit_dest: Option<SocketAddr>,
     need_hello: bool,
+    /// Encryption state (None = plaintext).
+    crypto: Option<CryptoState>,
+    /// Our handshake packet payload, built once and resent byte-for-byte
+    /// (a Noise message cannot be regenerated).
+    hello_blob: Option<Vec<u8>>,
     /// The peer acknowledged a packet carrying our HELLO.
     hello_acked: bool,
     peer_max_data: u64,
@@ -339,6 +351,11 @@ impl Connection {
             path_responses: Default::default(),
             transmit_dest: None,
             need_hello: false,
+            crypto: match side {
+                Side::Client => cfg.server_public_key.as_ref().map(crypto::client),
+                Side::Server => cfg.server_private_key.as_ref().map(crypto::server),
+            },
+            hello_blob: None,
             hello_acked: false,
             peer_max_data: 0,
             close_pending: None,
@@ -508,7 +525,28 @@ impl Connection {
         }
         self.note_raw_rx(hdr.pn);
 
-        let payload = buf;
+        let header_len = data.len() - buf.len();
+        let opened;
+        let payload: &[u8] = if hdr.ty == PacketType::Initial {
+            if self.crypto.is_some() {
+                self.handle_initial_crypto(now, from, hdr.pn, buf);
+                return;
+            }
+            buf
+        } else {
+            match &self.crypto {
+                None => buf,
+                Some(c) => match c.open(hdr.pn, &data[..header_len], buf) {
+                    Some(p) => {
+                        opened = p;
+                        &opened
+                    }
+                    // Forged, corrupted, or keys not ready yet: drop
+                    // silently, as if the network had lost it.
+                    None => return,
+                },
+            }
+        };
         if hdr.ty == PacketType::Repair {
             self.fec_seen = true;
             self.record_pn(now, hdr.pn);
@@ -528,6 +566,69 @@ impl Connection {
                 self.process_recovered(now, pn, &p);
             }
         }
+    }
+
+    /// The HELLO frame we send, before any encryption.
+    fn hello_frame(&self) -> Vec<u8> {
+        let mut h = Vec::new();
+        Frame::Hello {
+            version: u64::from(crate::packet::VERSION),
+            max_data: self.local_max_data,
+        }
+        .encode(&mut h);
+        h
+    }
+
+    fn hello_blob(&mut self) -> Option<Vec<u8>> {
+        if self.hello_blob.is_none() {
+            let h = self.hello_frame();
+            let blob = match self.crypto.as_mut() {
+                None => h,
+                // Client: first Noise message (-> e, es) carrying our HELLO.
+                Some(c) => {
+                    let msg = c.write_handshake(&h)?;
+                    let mut b = Vec::new();
+                    Frame::Handshake(&msg).encode(&mut b);
+                    b
+                }
+            };
+            self.hello_blob = Some(blob);
+        }
+        self.hello_blob.clone()
+    }
+
+    /// An Initial packet when encryption is on: one Noise handshake message.
+    fn handle_initial_crypto(&mut self, now: Instant, from: SocketAddr, pn: u64, payload: &[u8]) {
+        let transport = self.crypto.as_ref().is_some_and(|c| c.is_transport());
+        if transport {
+            // A retransmitted handshake message: the peer did not get our
+            // answer. Resend the cached one (server) or ignore (client).
+            self.record_pn(now, pn);
+            if self.side == Side::Server && !self.hello_acked {
+                self.need_hello = true;
+            }
+            return;
+        }
+        let Some(Ok(Frame::Handshake(msg))) = Frames::new(payload).next() else {
+            return;
+        };
+        let Some(inner) = self.crypto.as_mut().unwrap().read_handshake(msg) else {
+            return; // wrong key or garbage
+        };
+        if self.side == Side::Server {
+            // Answer (<- e, ee) right away; this completes the handshake.
+            let h = self.hello_frame();
+            let Some(msg2) = self.crypto.as_mut().unwrap().write_handshake(&h) else {
+                return;
+            };
+            let mut b = Vec::new();
+            Frame::Handshake(&msg2).encode(&mut b);
+            self.hello_blob = Some(b);
+        }
+        if !self.crypto.as_mut().unwrap().finish() {
+            return;
+        }
+        self.process_payload(now, from, pn, &inner);
     }
 
     /// A valid packet arrived from `from`. If that is not the address we
@@ -641,6 +742,9 @@ impl Connection {
             eliciting |= f.is_ack_eliciting();
             match f {
                 Frame::Padding | Frame::Ping => {}
+                // Only meaningful inside an Initial packet with encryption
+                // on (handled before we get here); a plaintext peer ignores it.
+                Frame::Handshake(_) => {}
                 Frame::Hello { version, max_data } => {
                     if version != u64::from(crate::packet::VERSION) {
                         self.fail(now, CloseReason::ProtocolError("version"));
@@ -651,7 +755,11 @@ impl Connection {
                         // Server: (re)answer every client hello; the
                         // previous answer may have been lost.
                         Side::Server => self.need_hello = true,
-                        Side::Client => self.need_hello = false,
+                        Side::Client => {
+                            // The server's HELLO proves it got ours.
+                            self.need_hello = false;
+                            self.hello_acked = true;
+                        }
                     }
                     if self.state == State::Handshaking {
                         self.state = State::Established;
@@ -980,7 +1088,22 @@ impl Connection {
     /// Build the next datagram to send, if any.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Transmit> {
         let peer = self.peer;
-        let data = self.poll_transmit_inner(now)?;
+        let mut data = self.poll_transmit_inner(now)?;
+        if let Some(c) = &self.crypto {
+            let mut b = data.as_slice();
+            let hdr = Header::decode(&mut b).expect("we built it");
+            if hdr.ty != PacketType::Initial {
+                let hl = data.len() - b.len();
+                let mut sealed = Vec::with_capacity(data.len() + crypto::TAG_LEN);
+                sealed.extend_from_slice(&data[..hl]);
+                if !c.seal(hdr.pn, &data[..hl], &data[hl..], &mut sealed) {
+                    // Keys not ready (should not happen): never send plaintext.
+                    self.transmit_dest = None;
+                    return None;
+                }
+                data = sealed;
+            }
+        }
         if let Some(dest) = self.transmit_dest.take() {
             return Some(Transmit { dest, data });
         }
@@ -1063,13 +1186,15 @@ impl Connection {
             return None;
         }
 
+        if self.need_hello {
+            self.need_hello = false;
+            if let Some(blob) = self.hello_blob() {
+                return Some(self.build_initial(now, blob));
+            }
+        }
         let pn = self.next_pn;
         self.next_pn += 1;
-        let ty = if self.need_hello {
-            PacketType::Initial
-        } else {
-            PacketType::Data
-        };
+        let ty = PacketType::Data;
         let mut out = Vec::with_capacity(MAX_DATAGRAM);
         Header {
             ty,
@@ -1095,19 +1220,9 @@ impl Connection {
         // ACK: send one if owed, and piggyback one on every ack-eliciting
         // packet. ACKs are tiny, and if the peer's last ACK-only packet was
         // lost this is how it finally learns what we have.
-        let will_elicit = self.need_hello || has_data || send_max_data || is_probe;
+        let will_elicit = has_data || send_max_data || is_probe;
         if (ack_pending || will_elicit) && !self.recv_pns.is_empty() {
             self.write_ack(now, &mut out);
-        }
-        if self.need_hello {
-            Frame::Hello {
-                version: u64::from(crate::packet::VERSION),
-                max_data: self.local_max_data,
-            }
-            .encode(&mut out);
-            sp.hello = true;
-            sp.ack_eliciting = true;
-            self.need_hello = false;
         }
         if send_max_data {
             Frame::MaxData(self.local_max_data).encode(&mut out);
@@ -1119,16 +1234,12 @@ impl Connection {
             // Leave room for the STREAM frame header (worst case 1+8+2),
             // and for FEC metadata so a repair packet still fits.
             let reserve = if fec_m > 0 { fec::RESERVE } else { 0 };
-            let room = MAX_DATAGRAM.saturating_sub(out.len() + 11 + reserve);
+            let room = MAX_DATAGRAM.saturating_sub(out.len() + 11 + reserve + crypto::TAG_LEN);
             if let Some((r, fin)) = self.send.next_chunk(room, self.peer_max_data) {
-                let mut data = Vec::with_capacity((r.end - r.start) as usize);
-                self.send.copy_range(&r, &mut data);
-                Frame::Stream {
-                    offset: r.start,
-                    fin,
-                    data: &data,
-                }
-                .encode(&mut out);
+                // Write the frame header, then copy the bytes straight from
+                // the send buffer into the packet: one copy, no temporary.
+                Frame::encode_stream_header(r.start, (r.end - r.start) as usize, fin, &mut out);
+                self.send.copy_range(&r, &mut out);
                 sp.stream = Some((r, fin));
                 sp.ack_eliciting = true;
             }
@@ -1204,6 +1315,40 @@ impl Connection {
         self.ack_deadline = None;
         self.ack_now = false;
         self.stats.acks_sent += 1;
+    }
+
+    /// The handshake packet: our cached HELLO / Noise message, nothing else.
+    fn build_initial(&mut self, now: Instant, blob: Vec<u8>) -> Vec<u8> {
+        let pn = self.next_pn;
+        self.next_pn += 1;
+        let mut out = Vec::with_capacity(64 + blob.len());
+        Header {
+            ty: PacketType::Initial,
+            conn_id: self.conn_id,
+            pn,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&blob);
+        self.stats.packets_sent += 1;
+        self.stats.bytes_sent += out.len() as u64;
+        self.bytes_in_flight += out.len();
+        self.time_of_last_ack_eliciting = Some(now);
+        self.sent.insert(
+            pn,
+            SentPacket {
+                time_sent: now,
+                size: out.len(),
+                ack_eliciting: true,
+                stream: None,
+                hello: true,
+                max_data: false,
+                delivered: self.delivered,
+                delivered_time: self.delivered_time,
+                first_sent_time: self.first_sent_time,
+                app_limited: true,
+            },
+        );
+        out
     }
 
     fn build_path_frame(&mut self, f: Frame) -> Vec<u8> {

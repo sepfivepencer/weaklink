@@ -290,9 +290,13 @@ impl RecvStream {
 
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.ready.len());
-        for (dst, src) in out.iter_mut().zip(self.ready.drain(..n)) {
-            *dst = src;
-        }
+        // A VecDeque is a ring buffer: its contents are at most two
+        // contiguous slices. Copy them with memcpy instead of byte by byte.
+        let (a, b) = self.ready.as_slices();
+        let na = n.min(a.len());
+        out[..na].copy_from_slice(&a[..na]);
+        out[na..n].copy_from_slice(&b[..n - na]);
+        self.ready.drain(..n);
         self.read_off += n as u64;
         n
     }

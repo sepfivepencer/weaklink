@@ -106,6 +106,7 @@ mod frame_type {
     pub const STREAM: u64 = 0x08;
     pub const STREAM_FIN: u64 = 0x09;
     pub const HELLO: u64 = 0x10;
+    pub const HANDSHAKE: u64 = 0x11;
     pub const PATH_CHALLENGE: u64 = 0x1a;
     pub const PATH_RESPONSE: u64 = 0x1b;
     pub const LOSS_REPORT: u64 = 0x20;
@@ -152,6 +153,8 @@ pub enum Frame<'a> {
     Close {
         code: u64,
     },
+    /// A Noise handshake message (Stage 4); its payload is a HELLO frame.
+    Handshake(&'a [u8]),
     /// "Can you hear me at this address?" (RFC 9000 §8.2). 8 random bytes.
     PathChallenge([u8; 8]),
     /// Echo of a PATH_CHALLENGE, proving the sender owns the address.
@@ -182,14 +185,7 @@ impl Frame<'_> {
                 varint::write(out, *m);
             }
             Frame::Stream { offset, fin, data } => {
-                let ty = if *fin {
-                    frame_type::STREAM_FIN
-                } else {
-                    frame_type::STREAM
-                };
-                varint::write(out, ty);
-                varint::write(out, *offset);
-                varint::write(out, data.len() as u64);
+                Frame::encode_stream_header(*offset, data.len(), *fin, out);
                 out.extend_from_slice(data);
             }
             Frame::Hello { version, max_data } => {
@@ -200,6 +196,11 @@ impl Frame<'_> {
             Frame::Close { code } => {
                 varint::write(out, frame_type::CLOSE);
                 varint::write(out, *code);
+            }
+            Frame::Handshake(m) => {
+                varint::write(out, frame_type::HANDSHAKE);
+                varint::write(out, m.len() as u64);
+                out.extend_from_slice(m);
             }
             Frame::PathChallenge(d) => {
                 varint::write(out, frame_type::PATH_CHALLENGE);
@@ -214,6 +215,19 @@ impl Frame<'_> {
                 varint::write(out, *p);
             }
         }
+    }
+
+    /// Write only the header of a STREAM frame; the caller appends `len`
+    /// data bytes. Lets the sender copy data directly into the packet.
+    pub fn encode_stream_header(offset: u64, len: usize, fin: bool, out: &mut Vec<u8>) {
+        let ty = if fin {
+            frame_type::STREAM_FIN
+        } else {
+            frame_type::STREAM
+        };
+        varint::write(out, ty);
+        varint::write(out, offset);
+        varint::write(out, len as u64);
     }
 
     /// Bytes a STREAM frame header takes (type + offset + length), so the
@@ -333,6 +347,15 @@ fn decode_frame<'a>(buf: &mut &'a [u8]) -> Result<Frame<'a>, DecodeError> {
         frame_type::CLOSE => Frame::Close {
             code: varint::read(buf)?,
         },
+        frame_type::HANDSHAKE => {
+            let len = varint::read(buf)? as usize;
+            if buf.len() < len {
+                return Err(DecodeError::Truncated);
+            }
+            let (m, rest) = buf.split_at(len);
+            *buf = rest;
+            Frame::Handshake(m)
+        }
         frame_type::PATH_CHALLENGE | frame_type::PATH_RESPONSE => {
             if buf.len() < 8 {
                 return Err(DecodeError::Truncated);
@@ -390,6 +413,7 @@ mod tests {
             Frame::Ping,
             Frame::Close { code: 7 },
             Frame::LossReport(42),
+            Frame::Handshake(b"noise message"),
             Frame::PathChallenge([1, 2, 3, 4, 5, 6, 7, 8]),
             Frame::PathResponse([8, 7, 6, 5, 4, 3, 2, 1]),
             Frame::Padding,

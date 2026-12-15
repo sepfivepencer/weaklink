@@ -278,6 +278,7 @@ fn deterministic_replay() {
 #[ignore]
 fn many_seeds() {
     let data = payload(300 << 10);
+    let keys = weaklink::crypto::generate_keypair();
     let start: u64 = std::env::var("SEED").map_or(0, |v| v.parse().unwrap());
     for seed in start..3000u64 {
         let loss = [0.0, 0.02, 0.1, 0.2, 0.3][(seed % 5) as usize];
@@ -305,6 +306,8 @@ fn many_seeds() {
                 weaklink::conn::FecMode::Fixed { k: 8, m: 2 },
                 weaklink::conn::FecMode::Fixed { k: 1, m: 1 },
             ][(seed / 3 % 4) as usize],
+            server_private_key: (seed % 2 == 0).then_some(keys.0),
+            server_public_key: (seed % 2 == 0).then_some(keys.1),
             ..Config::default()
         };
         let o = transfer(&data, up, down, cfg);
@@ -403,4 +406,76 @@ fn survives_wifi_to_4g_switch() {
     );
     check(&data, &o, "migration at 300 ms");
     assert_eq!(o.server.migrations, 1);
+}
+
+fn encrypted_config() -> Config {
+    let (sk, pk) = weaklink::crypto::generate_keypair();
+    Config {
+        server_private_key: Some(sk),
+        server_public_key: Some(pk),
+        ..Config::default()
+    }
+}
+
+#[test]
+fn encrypted_transfer_at_ten_percent_loss() {
+    let data = payload(1 << 20);
+    let o = transfer(
+        &data,
+        link(0.10, 25, 71),
+        link(0.10, 25, 72),
+        encrypted_config(),
+    );
+    check(&data, &o, "Noise NK encrypted, 10% loss");
+}
+
+#[test]
+fn bytes_on_the_wire_are_encrypted() {
+    // Run a client/server pair by hand and inspect every datagram.
+    let cfg = encrypted_config();
+    let saddr: SocketAddr = "10.0.0.2:9000".parse().unwrap();
+    let caddr: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+    let now = Instant::now();
+    let mut c = Connection::new_client(9, saddr, now, cfg.clone());
+    let secret = b"TOP-SECRET-PAYLOAD-1234567890";
+    let first = c.poll_transmit(now).unwrap().data;
+    let mut s = Connection::new_server(caddr, now, cfg, &first).unwrap();
+    let mut wire = Vec::new();
+    for _ in 0..20 {
+        if c.is_established() {
+            c.write(secret);
+        }
+        while let Some(t) = c.poll_transmit(now) {
+            wire.extend_from_slice(&t.data);
+            s.handle_datagram(now, caddr, &t.data);
+        }
+        while let Some(t) = s.poll_transmit(now) {
+            c.handle_datagram(now, saddr, &t.data);
+        }
+    }
+    let mut buf = [0u8; 64];
+    assert!(
+        matches!(s.read(&mut buf), ReadResult::Data(n) if buf[..n.min(secret.len())] == secret[..n.min(secret.len())])
+    );
+    assert!(
+        !wire.windows(secret.len()).any(|w| w == secret),
+        "plaintext visible on the wire"
+    );
+}
+
+#[test]
+fn wrong_server_key_never_connects() {
+    let (sk, _) = weaklink::crypto::generate_keypair();
+    let (_, other_pk) = weaklink::crypto::generate_keypair();
+    let cfg = Config {
+        server_private_key: Some(sk),
+        server_public_key: Some(other_pk),
+        ..Config::default()
+    };
+    let saddr: SocketAddr = "10.0.0.2:9000".parse().unwrap();
+    let caddr: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+    let now = Instant::now();
+    let mut c = Connection::new_client(9, saddr, now, cfg.clone());
+    let first = c.poll_transmit(now).unwrap().data;
+    assert!(Connection::new_server(caddr, now, cfg, &first).is_none());
 }

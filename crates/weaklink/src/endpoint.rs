@@ -296,7 +296,8 @@ fn close_error(r: CloseReason) -> io::Error {
 }
 
 async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnShared>>>) {
-    let mut buf = vec![0u8; 65536];
+    let mut bufs: Vec<Vec<u8>> = (0..crate::sys::BATCH).map(|_| vec![0u8; 2048]).collect();
+    let mut meta = Vec::with_capacity(crate::sys::BATCH);
     let mut out: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
     loop {
         let socket = ep.socket();
@@ -328,10 +329,9 @@ async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnSh
             }
             cs.changed.notify_waiters();
         }
-        for (pkt, addr) in out.drain(..) {
-            // A failed send is just a lost packet; recovery handles it.
-            let _ = socket.send_to(&pkt, addr).await;
-        }
+        // One sendmmsg per 32 packets instead of one sendto each.
+        crate::sys::send_all(&socket, &out).await;
+        out.clear();
 
         let empty = ep.conns.lock().unwrap().is_empty();
         if empty && !ep.accepting.load(Ordering::Relaxed) {
@@ -346,14 +346,22 @@ async fn drive(ep: Arc<EndpointShared>, incoming: Option<mpsc::Sender<Arc<ConnSh
             }
         };
         tokio::select! {
-            r = socket.recv_from(&mut buf) => {
-                if let Ok((n, from)) = r {
-                    handle_incoming(&ep, &incoming, &buf[..n], from);
+            r = socket.readable() => {
+                if r.is_err() {
+                    continue;
                 }
-                // Drain whatever else is already queued before sending.
-                for _ in 0..64 {
-                    match socket.try_recv_from(&mut buf) {
-                        Ok((n, from)) => handle_incoming(&ep, &incoming, &buf[..n], from),
+                // Drain what is queued, up to 32 datagrams per recvmmsg,
+                // before going back to send ACKs and data.
+                for _ in 0..8 {
+                    match crate::sys::try_recv(&socket, &mut bufs, &mut meta) {
+                        Ok(_) => {
+                            for (i, &(n, from)) in meta.iter().enumerate() {
+                                handle_incoming(&ep, &incoming, &bufs[i][..n], from);
+                            }
+                            if meta.len() < crate::sys::BATCH && crate::sys::batching_enabled() {
+                                break;
+                            }
+                        }
                         Err(_) => break,
                     }
                 }

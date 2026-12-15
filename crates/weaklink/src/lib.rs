@@ -9,6 +9,7 @@
 
 pub mod cc;
 pub mod conn;
+pub mod crypto;
 pub mod endpoint;
 pub mod fec;
 pub mod gf256;
@@ -17,6 +18,7 @@ pub mod rangeset;
 pub mod rs;
 pub mod rtt;
 pub mod stream;
+pub mod sys;
 pub mod varint;
 
 pub use cc::CcAlgo;
