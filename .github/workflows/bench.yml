@@ -1,0 +1,38 @@
+name: Loss benchmark
+
+# Runs the TCP vs WeakLink throughput-vs-loss sweep under the kernel's netem
+# and uploads the CSV and chart. Manual, or on pushes that touch the protocol.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/weaklink/src/**"
+      - "crates/wl-bench/**"
+      - "scripts/bench-loss.sh"
+      - "scripts/plot_loss.py"
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Kernel modules for netem and BBR
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" iproute2 python3-matplotlib || true
+          sudo modprobe sch_netem
+          sudo modprobe tcp_bbr || true
+          cat /proc/sys/net/ipv4/tcp_available_congestion_control
+      - run: cargo build --release -p wl-bench
+      - name: Sweep
+        run: sudo -E env "PATH=$PATH" ./scripts/bench-loss.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loss-sweep
+          path: |
+            results/loss-sweep.csv
+            docs/img/throughput-vs-loss.png
