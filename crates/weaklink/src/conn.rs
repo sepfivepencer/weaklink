@@ -10,6 +10,7 @@
 //! other QUIC stacks are built this way.
 
 use crate::cc::{self, CcAlgo, CongestionController, LossClassifier, RateSample};
+use crate::fec::{self, FecDecoder, FecEncoder};
 use crate::packet::{AckFrame, DecodeError, Frame, Frames, Header, PacketType, MAX_DATAGRAM};
 use crate::rangeset::RangeSet;
 use crate::rtt::RttEstimator;
@@ -25,6 +26,19 @@ const MAX_REORDER_THRESHOLD: u64 = 64;
 /// Upper bound for the probe timeout after backoff.
 const MAX_PTO: Duration = Duration::from_secs(5);
 
+/// Forward error correction mode (Stage 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FecMode {
+    Off,
+    /// k = 16, m chosen from the loss rate the receiver reports.
+    Adaptive,
+    /// Always k data + m repair packets per block.
+    Fixed {
+        k: usize,
+        m: usize,
+    },
+}
+
 /// Tunables. The defaults are deliberately simple for Stage 1.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -34,6 +48,8 @@ pub struct Config {
     pub loss_tolerant: bool,
     /// Spread packets out over the RTT instead of sending bursts.
     pub pacing: bool,
+    /// Forward error correction.
+    pub fec: FecMode,
     /// Flow-control window: how many bytes we let the peer send beyond
     /// what our application has read.
     pub recv_window: u64,
@@ -56,6 +72,7 @@ impl Default for Config {
             cc: CcAlgo::Bbr,
             loss_tolerant: true,
             pacing: true,
+            fec: FecMode::Adaptive,
             recv_window: 4 << 20,
             send_buffer: 4 << 20,
             max_ack_delay: Duration::from_millis(5),
@@ -115,6 +132,14 @@ pub struct Stats {
     pub cwnd: u64,
     /// Current reordering threshold (packets).
     pub reorder_threshold: u64,
+    /// FEC repair packets we sent.
+    pub fec_repair_sent: u64,
+    /// Lost packets we rebuilt from repair packets (no retransmission needed).
+    pub fec_recovered: u64,
+    /// Raw loss rate the peer reports seeing on our packets (0..1).
+    pub peer_loss: f64,
+    /// Current repair packets per block (0 = FEC idle).
+    pub fec_m: u64,
 }
 
 /// What we remember about each packet until it is acked or lost.
@@ -179,6 +204,20 @@ pub struct Connection {
     /// Recently declared-lost packet numbers, to spot spurious losses.
     lost_recent: BTreeMap<u64, ()>,
     packet_threshold: u64,
+    // ---- FEC ----
+    fec_enc: FecEncoder,
+    fec_dec: FecDecoder,
+    repair_queue: std::collections::VecDeque<Vec<u8>>,
+    /// Peer has sent us repair packets, so keep payloads for decoding.
+    fec_seen: bool,
+    /// Loss rate the peer reports (drives our redundancy).
+    peer_loss: f64,
+    // Receiver-side raw loss estimate, reported to the peer.
+    loss_win_start: Option<u64>,
+    loss_win_rx: u64,
+    loss_win_top: u64,
+    loss_ewma: Option<f64>,
+    loss_report_pending: bool,
     send: SendStream,
     need_hello: bool,
     /// The peer acknowledged a packet carrying our HELLO.
@@ -247,6 +286,16 @@ impl Connection {
             pacer_wakeup: None,
             lost_recent: BTreeMap::new(),
             packet_threshold: cfg.packet_threshold,
+            fec_enc: FecEncoder::default(),
+            fec_dec: FecDecoder::default(),
+            repair_queue: Default::default(),
+            fec_seen: false,
+            peer_loss: 0.0,
+            loss_win_start: None,
+            loss_win_rx: 0,
+            loss_win_top: 0,
+            loss_ewma: None,
+            loss_report_pending: false,
             send: SendStream::new(cfg.send_buffer),
             need_hello: false,
             hello_acked: false,
@@ -283,7 +332,33 @@ impl Connection {
         let mut s = self.stats.clone();
         s.cwnd = self.cc.window() as u64;
         s.reorder_threshold = self.packet_threshold;
+        s.peer_loss = self.peer_loss;
+        s.fec_m = self.fec_params().1 as u64;
         s
+    }
+
+    /// (k, m) for the next FEC block.
+    fn fec_params(&self) -> (usize, usize) {
+        match self.cfg.fec {
+            FecMode::Off => (0, 0),
+            FecMode::Fixed { k, m } => (k.clamp(1, fec::MAX_K), m.min(fec::MAX_K)),
+            FecMode::Adaptive => {
+                // BBR ignores random loss, so on a short path a plain
+                // retransmission is cheaper than 2p of extra bandwidth.
+                // FEC still pays off when (a) the controller is loss-based
+                // (a repaired loss never shrinks its window) or (b) the RTT
+                // is long, because then every hole blocks the receiver's
+                // in-order delivery for a whole round trip.
+                let useful =
+                    self.cfg.cc != CcAlgo::Bbr || self.rtt.smoothed() >= Duration::from_millis(100);
+                let m = if useful {
+                    fec::adaptive_m(fec::MAX_K, self.peer_loss)
+                } else {
+                    0
+                };
+                (fec::MAX_K, m)
+            }
+        }
     }
 
     pub fn cc_name(&self) -> &'static str {
@@ -385,27 +460,86 @@ impl Connection {
         if self.recv_pns.contains(hdr.pn) {
             return; // duplicated by the network
         }
-        // Parse every frame first so a malformed packet changes nothing.
-        let frames: Result<Vec<Frame>, DecodeError> = Frames::new(buf).collect();
-        let Ok(frames) = frames else {
-            return;
-        };
-
         self.stats.packets_received += 1;
         self.last_rx = now;
         // Stage 3 adds path validation before trusting a new address.
         self.peer = from;
+        self.note_raw_rx(hdr.pn);
 
-        // --- record the packet number for our next ACK ---
+        let payload = buf;
+        if hdr.ty == PacketType::Repair {
+            self.fec_seen = true;
+            self.record_pn(now, hdr.pn);
+            if let Ok(rec) = self.fec_dec.on_repair(payload) {
+                for (pn, p) in rec {
+                    self.process_recovered(now, pn, &p);
+                }
+            }
+            return;
+        }
+        if !self.process_payload(now, hdr.pn, payload) {
+            return;
+        }
+        if self.fec_seen {
+            for (pn, p) in self.fec_dec.on_source(hdr.pn, payload) {
+                self.process_recovered(now, pn, &p);
+            }
+        }
+    }
+
+    /// A packet rebuilt by FEC: handle it exactly as if it had arrived.
+    fn process_recovered(&mut self, now: Instant, pn: u64, payload: &[u8]) {
+        if self.recv_pns.contains(pn) || self.state == State::Closed {
+            return;
+        }
+        self.stats.fec_recovered += 1;
+        self.process_payload(now, pn, payload);
+    }
+
+    /// Receiver-side loss estimate: per window of 128 packet numbers, how
+    /// many actually came off the wire (before FEC repair)?
+    fn note_raw_rx(&mut self, pn: u64) {
+        let start = *self.loss_win_start.get_or_insert(pn);
+        if pn < start {
+            return;
+        }
+        self.loss_win_rx += 1;
+        self.loss_win_top = self.loss_win_top.max(pn);
+        let span = self.loss_win_top - start + 1;
+        if span >= 128 {
+            let sample = (1.0 - self.loss_win_rx as f64 / span as f64).clamp(0.0, 1.0);
+            self.loss_ewma = Some(match self.loss_ewma {
+                None => sample,
+                Some(e) => 0.75 * e + 0.25 * sample,
+            });
+            self.loss_win_start = Some(self.loss_win_top + 1);
+            self.loss_win_rx = 0;
+            self.loss_report_pending = true;
+        }
+    }
+
+    fn record_pn(&mut self, now: Instant, pn: u64) -> bool {
         let in_order = match self.largest_recv {
             None => true,
-            Some((l, _)) => hdr.pn == l + 1,
+            Some((l, _)) => pn == l + 1,
         };
-        self.recv_pns.insert(hdr.pn..hdr.pn + 1);
+        self.recv_pns.insert(pn..pn + 1);
         self.recv_pns.keep_highest(32);
-        if self.largest_recv.is_none_or(|(l, _)| hdr.pn > l) {
-            self.largest_recv = Some((hdr.pn, now));
+        if self.largest_recv.is_none_or(|(l, _)| pn > l) {
+            self.largest_recv = Some((pn, now));
         }
+        in_order
+    }
+
+    /// Process the frames of one packet. Returns false if the packet was
+    /// malformed or ended the connection.
+    fn process_payload(&mut self, now: Instant, pn: u64, payload: &[u8]) -> bool {
+        // Parse every frame first so a malformed packet changes nothing.
+        let frames: Result<Vec<Frame>, DecodeError> = Frames::new(payload).collect();
+        let Ok(frames) = frames else {
+            return false;
+        };
+        let in_order = self.record_pn(now, pn);
 
         let mut eliciting = false;
         for f in frames {
@@ -415,7 +549,7 @@ impl Connection {
                 Frame::Hello { version, max_data } => {
                     if version != u64::from(crate::packet::VERSION) {
                         self.fail(now, CloseReason::ProtocolError("version"));
-                        return;
+                        return false;
                     }
                     self.peer_max_data = self.peer_max_data.max(max_data);
                     match self.side {
@@ -430,21 +564,22 @@ impl Connection {
                 }
                 Frame::Ack(ack) => self.on_ack(now, &ack),
                 Frame::MaxData(m) => self.peer_max_data = self.peer_max_data.max(m),
+                Frame::LossReport(permille) => self.peer_loss = permille as f64 / 1000.0,
                 Frame::Stream { offset, fin, data } => {
                     let end = offset + data.len() as u64;
                     if end > self.local_max_data {
                         self.fail(now, CloseReason::ProtocolError("flow control"));
-                        return;
+                        return false;
                     }
                     if self.recv.insert(offset, data, fin).is_err() {
                         self.fail(now, CloseReason::ProtocolError("final size"));
-                        return;
+                        return false;
                     }
                 }
                 Frame::Close { code } => {
                     self.close_reason.get_or_insert(CloseReason::Remote(code));
                     self.state = State::Closed;
-                    return;
+                    return false;
                 }
             }
         }
@@ -458,6 +593,7 @@ impl Connection {
                 self.ack_deadline = Some(now + self.cfg.max_ack_delay);
             }
         }
+        true
     }
 
     fn on_ack(&mut self, now: Instant, ack: &AckFrame) {
@@ -559,11 +695,19 @@ impl Connection {
             return;
         };
         let loss_delay = self.rtt.loss_delay();
+        // With FEC on, a missing packet may still be rebuilt when its
+        // block's repair packets arrive, up to k + m packets later.
+        let (k, m) = self.fec_params();
+        let threshold = if m > 0 {
+            self.packet_threshold.max((k + m + 2) as u64)
+        } else {
+            self.packet_threshold
+        };
         self.loss_time = None;
         let mut lost = Vec::new();
         for (&pn, p) in self.sent.range(..largest_acked) {
             let too_old = now.saturating_duration_since(p.time_sent) >= loss_delay;
-            let too_far = largest_acked >= pn + self.packet_threshold;
+            let too_far = largest_acked >= pn + threshold;
             if too_old || too_far {
                 lost.push(pn);
             } else {
@@ -731,10 +875,31 @@ impl Connection {
             }
             _ => {}
         }
+        let established = self.state == State::Established;
+        let (fec_k, fec_m) = self.fec_params();
+        if established {
+            // Repair packets go out right after the block they protect.
+            if let Some(body) = self.repair_queue.pop_front() {
+                return Some(self.build_repair(body));
+            }
+            // Tail protection: the stream ran dry with a partial block
+            // buffered. Losing the last packets is the worst case (only a
+            // timeout can detect it), so protect them now.
+            if self.fec_enc.pending() > 0 && !self.send.has_pending() {
+                let m = if self.cfg.fec == FecMode::Off {
+                    0
+                } else {
+                    fec_m.max(1)
+                };
+                self.repair_queue.extend(self.fec_enc.flush(m));
+                if let Some(body) = self.repair_queue.pop_front() {
+                    return Some(self.build_repair(body));
+                }
+            }
+        }
         let ack_pending = self.unacked_eliciting > 0 || self.ack_now;
         let send_ack = self.ack_now || (ack_pending && self.ack_deadline.is_some_and(|t| now >= t));
 
-        let established = self.state == State::Established;
         let is_probe = self.probes_pending > 0;
         let window = self.cc.window();
         let window_open = self.bytes_in_flight + MAX_DATAGRAM <= window;
@@ -774,6 +939,7 @@ impl Connection {
             pn,
         }
         .encode(&mut out);
+        let header_len = out.len();
 
         let mut sp = SentPacket {
             time_sent: now,
@@ -812,8 +978,10 @@ impl Connection {
             sp.ack_eliciting = true;
         }
         if can_send_data {
-            // Leave room for the STREAM frame header (worst case 1+8+2).
-            let room = MAX_DATAGRAM.saturating_sub(out.len() + 11);
+            // Leave room for the STREAM frame header (worst case 1+8+2),
+            // and for FEC metadata so a repair packet still fits.
+            let reserve = if fec_m > 0 { fec::RESERVE } else { 0 };
+            let room = MAX_DATAGRAM.saturating_sub(out.len() + 11 + reserve);
             if let Some((r, fin)) = self.send.next_chunk(room, self.peer_max_data) {
                 let mut data = Vec::with_capacity((r.end - r.start) as usize);
                 self.send.copy_range(&r, &mut data);
@@ -833,6 +1001,14 @@ impl Connection {
         }
         if is_probe {
             self.probes_pending -= 1;
+        }
+
+        if sp.stream.is_some() && fec_m > 0 {
+            if self.fec_enc.add(pn, &out[header_len..]) >= fec_k {
+                self.repair_queue.extend(self.fec_enc.flush(fec_m));
+            }
+        } else if fec_m == 0 && self.fec_enc.pending() > 0 {
+            self.fec_enc.flush(0); // FEC switched off: drop the partial block
         }
 
         sp.size = out.len();
@@ -881,10 +1057,40 @@ impl Connection {
             ranges,
         })
         .encode(out);
+        if self.loss_report_pending {
+            let permille = (self.loss_ewma.unwrap_or(0.0) * 1000.0).round() as u64;
+            Frame::LossReport(permille).encode(out);
+            self.loss_report_pending = false;
+        }
         self.unacked_eliciting = 0;
         self.ack_deadline = None;
         self.ack_now = false;
         self.stats.acks_sent += 1;
+    }
+
+    fn build_repair(&mut self, body: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MAX_DATAGRAM);
+        let pn = self.next_pn;
+        self.next_pn += 1;
+        Header {
+            ty: PacketType::Repair,
+            conn_id: self.conn_id,
+            pn,
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&body);
+        debug_assert!(
+            out.len() <= MAX_DATAGRAM,
+            "repair packet {} bytes",
+            out.len()
+        );
+        if self.cfg.pacing {
+            self.pacer_tokens -= out.len() as f64;
+        }
+        self.stats.packets_sent += 1;
+        self.stats.bytes_sent += out.len() as u64;
+        self.stats.fec_repair_sent += 1;
+        out
     }
 
     fn build_close(&mut self, now: Instant, code: u64) -> Vec<u8> {

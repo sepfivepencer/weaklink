@@ -10,8 +10,11 @@
 pub mod cc;
 pub mod conn;
 pub mod endpoint;
+pub mod fec;
+pub mod gf256;
 pub mod packet;
 pub mod rangeset;
+pub mod rs;
 pub mod rtt;
 pub mod stream;
 pub mod varint;

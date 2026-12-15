@@ -15,6 +15,7 @@ struct Outcome {
     received: Vec<u8>,
     sim_time: Duration,
     client: weaklink::Stats,
+    server: weaklink::Stats,
     srtt: Duration,
 }
 
@@ -75,6 +76,7 @@ fn transfer(data: &[u8], up: LinkConfig, down: LinkConfig, cfg: Config) -> Outco
                 received,
                 sim_time: now - t0,
                 client: client.stats().clone(),
+                server: server.as_ref().unwrap().stats(),
                 srtt: client.rtt().smoothed(),
             };
         }
@@ -272,6 +274,17 @@ fn many_seeds() {
         let cfg = Config {
             recv_window: if seed % 4 == 0 { 32 << 10 } else { 4 << 20 },
             idle_timeout: Duration::from_secs(60),
+            cc: [
+                weaklink::CcAlgo::Bbr,
+                weaklink::CcAlgo::Cubic,
+                weaklink::CcAlgo::Reno,
+            ][(seed % 3) as usize],
+            fec: [
+                weaklink::conn::FecMode::Adaptive,
+                weaklink::conn::FecMode::Off,
+                weaklink::conn::FecMode::Fixed { k: 8, m: 2 },
+                weaklink::conn::FecMode::Fixed { k: 1, m: 1 },
+            ][(seed / 3 % 4) as usize],
             ..Config::default()
         };
         let o = transfer(&data, up, down, cfg);
@@ -301,4 +314,59 @@ fn queue_overflow_is_classified_as_congestion() {
     check(&data, &o, "cubic+lt, congestion only");
     assert!(o.client.congestion_events > 0);
     assert_eq!(o.client.random_loss_events, 0);
+}
+
+#[test]
+fn fec_rebuilds_lost_packets() {
+    let data = payload(2 << 20);
+    let cfg = Config {
+        cc: weaklink::CcAlgo::Cubic,
+        fec: weaklink::conn::FecMode::Fixed { k: 16, m: 4 },
+        ..Config::default()
+    };
+    // Unlimited bandwidth: every loss is random, none from queue overflow.
+    let mk = |seed| LinkConfig {
+        loss: 0.05,
+        delay: Duration::from_millis(25),
+        seed,
+        ..Default::default()
+    };
+    let o = transfer(&data, mk(41), mk(42), cfg);
+    check(&data, &o, "5% loss, FEC 16+4");
+    // Most losses are repaired at the receiver, so few are retransmitted.
+    assert!(
+        o.server.fec_recovered > 50,
+        "recovered {}",
+        o.server.fec_recovered
+    );
+    assert!(o.client.packets_lost * 3 < o.server.fec_recovered);
+}
+
+#[test]
+fn adaptive_fec_follows_loss_report() {
+    let data = payload(2 << 20);
+    let cfg = Config {
+        cc: weaklink::CcAlgo::Cubic,
+        ..Config::default()
+    };
+    let mk = |loss, seed| LinkConfig {
+        loss,
+        delay: Duration::from_millis(25),
+        seed,
+        ..Default::default()
+    };
+    let clean = transfer(&data, mk(0.0, 51), mk(0.0, 52), cfg.clone());
+    assert_eq!(
+        clean.client.fec_repair_sent, 0,
+        "no loss => no FEC overhead"
+    );
+    let lossy = transfer(&data, mk(0.1, 53), mk(0.1, 54), cfg);
+    check(&data, &lossy, "10% loss, adaptive FEC");
+    assert!(
+        lossy.client.peer_loss > 0.05,
+        "peer reported {}",
+        lossy.client.peer_loss
+    );
+    assert!(lossy.client.fec_repair_sent > 0);
+    assert!(lossy.server.fec_recovered > 0);
 }

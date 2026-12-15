@@ -35,6 +35,9 @@ struct CcOpts {
     no_loss_tolerant: bool,
     #[arg(long)]
     no_pacing: bool,
+    /// Forward error correction: off, adaptive, or K,M (e.g. 16,4).
+    #[arg(long, default_value = "adaptive")]
+    fec: String,
 }
 
 impl CcOpts {
@@ -43,6 +46,7 @@ impl CcOpts {
             cc: self.cc,
             loss_tolerant: !self.no_loss_tolerant,
             pacing: !self.no_pacing,
+            fec: parse_fec(&self.fec),
             ..Config::default()
         }
     }
@@ -132,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
             let r = sim::run(path.mb << 20, u, d, cc.config(), Duration::from_secs(600));
             let s = &r.stats;
             println!(
-                "{}: {:.1} Mbit/s, {:.2}s, sent {} lost {} spurious {} congestion events {} (random {}), cwnd {} KiB",
+                "{}: {:.1} Mbit/s, {:.2}s, sent {} lost {} spurious {} congestion events {} (random {}), cwnd {} KiB, fec repair {} recovered {} m={} peer_loss={:.3}",
                 cc.config().cc_label(),
                 r.goodput_mbit,
                 r.sim_time.as_secs_f64(),
@@ -141,7 +145,11 @@ async fn main() -> anyhow::Result<()> {
                 s.spurious_losses,
                 s.congestion_events,
                 s.random_loss_events,
-                s.cwnd / 1024
+                s.cwnd / 1024,
+                s.fec_repair_sent,
+                s.fec_recovered,
+                s.fec_m,
+                s.peer_loss
             );
         }
         Cmd::Sweep { path, losses } => {
@@ -192,6 +200,21 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn parse_fec(s: &str) -> weaklink::conn::FecMode {
+    use weaklink::conn::FecMode;
+    match s {
+        "off" => FecMode::Off,
+        "adaptive" => FecMode::Adaptive,
+        km => {
+            let (k, m) = km.split_once(',').expect("--fec off|adaptive|K,M");
+            FecMode::Fixed {
+                k: k.parse().expect("K"),
+                m: m.parse().expect("M"),
+            }
+        }
+    }
 }
 
 trait Label {

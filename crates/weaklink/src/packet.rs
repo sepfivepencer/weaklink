@@ -53,6 +53,8 @@ pub enum PacketType {
     Initial = 0,
     /// Everything after the handshake.
     Data = 1,
+    /// FEC repair packet (Stage 3). Body is not frames, see `fec.rs`.
+    Repair = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,7 @@ impl Header {
         let ty = match flags & 0x0f {
             0 => PacketType::Initial,
             1 => PacketType::Data,
+            2 => PacketType::Repair,
             t => return Err(DecodeError::BadPacketType(t)),
         };
         let conn_id = u64::from_be_bytes(buf[1..9].try_into().unwrap());
@@ -103,6 +106,7 @@ mod frame_type {
     pub const STREAM: u64 = 0x08;
     pub const STREAM_FIN: u64 = 0x09;
     pub const HELLO: u64 = 0x10;
+    pub const LOSS_REPORT: u64 = 0x20;
     pub const CLOSE: u64 = 0x1c;
 }
 
@@ -146,6 +150,9 @@ pub enum Frame<'a> {
     Close {
         code: u64,
     },
+    /// Receiver's view of the raw packet loss rate, in 1/1000.
+    /// Drives the sender's FEC redundancy (Stage 3).
+    LossReport(u64),
 }
 
 impl Frame<'_> {
@@ -153,7 +160,10 @@ impl Frame<'_> {
     /// (ACK-only packets are not ACKed, otherwise two peers would
     /// ACK each other's ACKs forever.)
     pub fn is_ack_eliciting(&self) -> bool {
-        !matches!(self, Frame::Ack(_) | Frame::Padding | Frame::Close { .. })
+        !matches!(
+            self,
+            Frame::Ack(_) | Frame::Padding | Frame::Close { .. } | Frame::LossReport(_)
+        )
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -184,6 +194,10 @@ impl Frame<'_> {
             Frame::Close { code } => {
                 varint::write(out, frame_type::CLOSE);
                 varint::write(out, *code);
+            }
+            Frame::LossReport(p) => {
+                varint::write(out, frame_type::LOSS_REPORT);
+                varint::write(out, *p);
             }
         }
     }
@@ -305,6 +319,7 @@ fn decode_frame<'a>(buf: &mut &'a [u8]) -> Result<Frame<'a>, DecodeError> {
         frame_type::CLOSE => Frame::Close {
             code: varint::read(buf)?,
         },
+        frame_type::LOSS_REPORT => Frame::LossReport(varint::read(buf)?.min(1000)),
         other => return Err(DecodeError::BadFrameType(other)),
     })
 }
@@ -348,6 +363,7 @@ mod tests {
             Frame::MaxData(42),
             Frame::Ping,
             Frame::Close { code: 7 },
+            Frame::LossReport(42),
             Frame::Padding,
         ];
         let mut out = Vec::new();
