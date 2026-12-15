@@ -1,0 +1,18 @@
+[package]
+name = "wl-doctor"
+description = "Explains in plain words why a network path is slow or broken"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+weaklink = { path = "../weaklink" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+wl-netsim = { path = "../wl-netsim" }

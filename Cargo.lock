@@ -759,6 +759,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wl-doctor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "tokio",
+ "weaklink",
+ "wl-netsim",
+]
+
+[[package]]
 name = "wl-netsim"
 version = "0.1.0"
 dependencies = [
