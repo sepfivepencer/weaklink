@@ -1,0 +1,26 @@
+[1mWeakLink doctor[0m
+
+[1;36mLoss, delay and jitter (UDP probes)[0m
+[31m  XX [0m500 probes, 40 lost (8.0%) round trip
+[36m  -- [0muplink loss 3.6%, downlink loss 4.6%
+[33m  !! [0mlosses come in bursts: 8.0 packets on average (random loss would give 1.1), longest 16 in a row (~160 ms)
+[36m  -- [0mround-trip time: min 45 ms, median 59 ms, 95% 70 ms, max 74 ms
+[32m  ok [0mjitter 6.5 ms (average change between consecutive probes)
+
+[1;36mPacket size (path MTU, Don't Fragment set)[0m
+[32m  ok [0mfull-size 1500-byte packets get through
+
+[1;36mTCP to the same server (connection resets)[0m
+[32m  ok [0mconnected in 0.8 ms and echoed 1024 KiB without a reset
+
+[1;36mWeakLink handshake[0m
+[32m  ok [0m127.0.0.1:9300: connected in 0.7 ms
+
+[1;31mThis path has a serious problem.[0m
+
+[1mWhat to do[0m
+  1. 8.0% loss makes classic TCP (CUBIC/Reno) crawl, because it reads every loss as
+     congestion. Use WeakLink with BBR (default), or TCP BBR.
+  2. Bursty loss is typical of weak Wi-Fi or cell signal and interference. Move closer to
+     the access point, prefer 5 GHz, or use a cable. FEC fixes short bursts; long ones
+     need retransmits.
