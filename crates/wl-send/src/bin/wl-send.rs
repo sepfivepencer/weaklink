@@ -1,20 +1,26 @@
-//! Send a file over WeakLink: `wl-send <file> <host:port>`.
+//! Send a file over WeakLink: `wl-send <file> <host:port> [--server-pub KEY] [--retry N]`.
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use clap::Parser;
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::time::Instant;
-use tokio::io::AsyncReadExt;
-use weaklink::WlStream;
-use wl_send::{human_bytes, print_stats, MAGIC};
+use std::time::Duration;
+use wl_send::{human_bytes, load_key, send_file, NetOpts, SendOpts};
 
 #[derive(Parser)]
-#[command(version, about = "Send a file over WeakLink")]
+#[command(version, about = "Send a file over WeakLink (resumes after a drop)")]
 struct Args {
     file: PathBuf,
-    /// Receiver address, e.g. 127.0.0.1:9000
+    /// Receiver address, e.g. 127.0.0.1:9000 or host.example:9000
     addr: String,
+    /// Receiver's public key (hex, or a file holding it). Turns on
+    /// encryption; must match the receiver's --key.
+    #[arg(long)]
+    server_pub: Option<String>,
+    /// Reconnect and resume up to N times after the connection drops.
+    #[arg(long, default_value_t = 5)]
+    retry: u32,
+    #[command(flatten)]
+    net: NetOpts,
 }
 
 #[tokio::main]
@@ -24,63 +30,29 @@ async fn main() -> anyhow::Result<()> {
         .await?
         .next()
         .context("could not resolve address")?;
-    let mut file = tokio::fs::File::open(&a.file)
-        .await
-        .with_context(|| format!("open {}", a.file.display()))?;
-    let size = file.metadata().await?.len();
-    let name = a
-        .file
-        .file_name()
-        .context("not a file")?
-        .to_string_lossy()
-        .into_owned();
-
-    let t0 = Instant::now();
-    let mut s = WlStream::connect(addr).await.context("handshake failed")?;
-    eprintln!("connected to {addr} in {:?}", t0.elapsed());
-
-    let mut header = MAGIC.to_vec();
-    header.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    header.extend_from_slice(name.as_bytes());
-    header.extend_from_slice(&size.to_be_bytes());
-    s.write_all(&header).await?;
-
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let t1 = Instant::now();
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        s.write_all(&buf[..n]).await?;
+    let mut config = a.net.config();
+    if let Some(k) = &a.server_pub {
+        config.server_public_key = Some(load_key(k)?);
     }
-    s.finish().await?;
-    let elapsed = t1.elapsed().as_secs_f64();
-
-    let mut theirs = [0u8; 32];
-    let mut got = 0;
-    while got < 32 {
-        let n = s.read(&mut theirs[got..]).await?;
-        if n == 0 {
-            bail!("receiver closed before sending checksum");
-        }
-        got += n;
-    }
-    // Read to EOF so our ACK of the receiver's FIN goes out before we close.
-    while s.read(&mut buf).await? > 0 {}
-    let ours: [u8; 32] = hasher.finalize().into();
-    print_stats("sender", &s.stats(), &s.rtt());
-    s.close().await;
-    if ours != theirs {
-        bail!("CHECKSUM MISMATCH: transfer corrupted");
-    }
+    let opts = SendOpts {
+        config,
+        retries: a.retry,
+        backoff: Duration::from_secs(1),
+    };
+    let r = send_file(addr, &a.file, &opts).await?;
+    let moved = r.size - r.resumed_from;
+    let secs = r.elapsed.as_secs_f64();
+    let resumed = if r.resumed_from > 0 {
+        format!(" (resumed at {})", human_bytes(r.resumed_from as f64))
+    } else {
+        String::new()
+    };
     println!(
-        "sent {name}: {} in {elapsed:.2}s = {}/s ({:.2} Mbit/s), sha256 ok",
-        human_bytes(size as f64),
-        human_bytes(size as f64 / elapsed),
-        size as f64 * 8.0 / elapsed / 1e6
+        "sent {}: {} in {secs:.2}s = {:.2} Mbit/s{resumed}, {} attempt(s), sha256 ok",
+        r.name,
+        human_bytes(r.size as f64),
+        moved as f64 * 8.0 / secs / 1e6,
+        r.attempts,
     );
     Ok(())
 }

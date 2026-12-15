@@ -291,18 +291,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 pub fn parse_fec(s: &str) -> weaklink::conn::FecMode {
-    use weaklink::conn::FecMode;
-    match s {
-        "off" => FecMode::Off,
-        "adaptive" => FecMode::Adaptive,
-        km => {
-            let (k, m) = km.split_once(',').expect("--fec off|adaptive|K,M");
-            FecMode::Fixed {
-                k: k.parse().expect("K"),
-                m: m.parse().expect("M"),
-            }
-        }
-    }
+    s.parse().unwrap_or_else(|e| panic!("--fec: {e}"))
 }
 
 trait Label {

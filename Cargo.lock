@@ -776,4 +776,5 @@ dependencies = [
  "sha2",
  "tokio",
  "weaklink",
+ "wl-netsim",
 ]
