@@ -27,7 +27,7 @@ SERIES = [
 losses = sorted({l for s in data.values() for l in s})
 xpos = {l: i for i, l in enumerate(losses)}
 
-fig, ax = plt.subplots(figsize=(9, 5.2), dpi=150)
+fig, ax = plt.subplots(figsize=(9, 5.8), dpi=150)
 fig.patch.set_facecolor("#ffffff")
 for key, label, color, style in SERIES:
     if key not in data:
@@ -37,8 +37,9 @@ for key, label, color, style in SERIES:
     ys = [v for _, v in pts]
     ax.plot(xs, ys, style, color=color, linewidth=2, marker="o", markersize=5,
             markeredgecolor="#ffffff", markeredgewidth=1.5, label=label, zorder=3)
-    ax.annotate(f"{ys[-1]:.1f}", (xs[-1], ys[-1]), xytext=(6, 0),
-                textcoords="offset points", va="center", fontsize=8, color="#666666")
+    if ys[-1] >= 1:
+        ax.annotate(f"{ys[-1]:.1f}", (xs[-1], ys[-1]), xytext=(6, 0),
+                    textcoords="offset points", va="center", fontsize=8, color="#666666")
 
 ax.set_xticks(range(len(losses)))
 ax.set_xticklabels([f"{l:g}%" for l in losses])
@@ -55,7 +56,7 @@ ax.tick_params(colors="#666666", labelsize=9)
 ax.set_title("Throughput vs loss rate: TCP vs WeakLink", loc="left", fontsize=13,
              color="#191919", pad=22)
 ax.text(0, 1.02, subtitle, transform=ax.transAxes, fontsize=9, color="#666666")
-ax.legend(frameon=False, fontsize=9, loc="upper right")
+ax.legend(frameon=False, fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3)
 fig.tight_layout()
 fig.savefig(dst)
 print(f"wrote {dst}")

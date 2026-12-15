@@ -23,7 +23,8 @@ jobs:
       - name: Kernel modules for netem and BBR
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" iproute2 python3-matplotlib || true
+          sudo apt-get install -y -q iproute2 python3-matplotlib
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
           sudo modprobe sch_netem
           sudo modprobe tcp_bbr || true
           cat /proc/sys/net/ipv4/tcp_available_congestion_control

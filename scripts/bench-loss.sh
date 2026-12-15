@@ -48,9 +48,11 @@ for loss in $LOSSES; do
     r=$(timeout $((SECS * 6)) $BIN client --addr 127.0.0.1:$PORT --secs "$SECS" --tcp "$algo" 2>/dev/null || echo "tcp-$algo,0")
     echo "$loss,${r}" | tee -a "$OUT"
   done
-  for cc in "--cc cubic --no-loss-tolerant" "--cc cubic" "--cc bbr"; do
+  for spec in "wl-cubic:--cc cubic --no-loss-tolerant" "wl-cubic+lt:--cc cubic" "wl-bbr:--cc bbr"; do
+    name=${spec%%:*}; cc=${spec#*:}
+    # A run that cannot finish within 6x its time counts as 0 (collapsed).
     # shellcheck disable=SC2086
-    r=$(timeout $((SECS * 6)) $BIN client --addr 127.0.0.1:$PORT --secs "$SECS" $cc 2>/dev/null || echo "wl-?,0")
+    r=$(timeout $((SECS * 6)) $BIN client --addr 127.0.0.1:$PORT --secs "$SECS" --label "$name" $cc 2>/dev/null || echo "$name,0")
     echo "$loss,${r}" | tee -a "$OUT"
   done
 done
