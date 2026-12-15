@@ -1,25 +1,39 @@
 [1mWeakLink doctor[0m
 
+[1;36mDNS (turning names into addresses)[0m
+[32m  ok [0msystem resolver: github.com -> 140.82.114.4 in 7.7 ms
+[32m  ok [0m1.1.1.1:53 over UDP: 140.82.114.3 in 4.9 ms (different from the system's answer: normal for CDNs, suspicious otherwise)
+[32m  ok [0m8.8.8.8:53 over UDP: 140.82.114.4 in 15 ms
+
+[1;36mUDP to the internet and NAT (STUN)[0m
+[32m  ok [0mstun.l.google.com:19302 sees us as 134.138.44.51:45082 (19 ms)
+[32m  ok [0mstun.cloudflare.com:3478 sees us as 134.138.44.51:45082 (18 ms)
+[36m  -- [0mwe are behind NAT (normal at home, on campus and on 4G)
+
 [1;36mLoss, delay and jitter (UDP probes)[0m
-[31m  XX [0m500 probes, 40 lost (8.0%) round trip
-[36m  -- [0muplink loss 3.6%, downlink loss 4.6%
-[33m  !! [0mlosses come in bursts: 8.0 packets on average (random loss would give 1.1), longest 16 in a row (~160 ms)
-[36m  -- [0mround-trip time: min 45 ms, median 59 ms, 95% 70 ms, max 74 ms
-[32m  ok [0mjitter 6.5 ms (average change between consecutive probes)
+[31m  XX [0m500 probes, 21 lost (4.2%) round trip
+[36m  -- [0muplink loss 3.6%, downlink loss 0.6%
+[36m  -- [0mlosses hit mostly uploads (your side sending)
+[33m  !! [0mlosses come in bursts: 7.0 packets on average (random loss would give 1.0), longest 16 in a row (~160 ms)
+[36m  -- [0mround-trip time: min 44 ms, median 58 ms, 95% 69 ms, max 72 ms
+[32m  ok [0mjitter 6.4 ms (average change between consecutive probes)
 
 [1;36mPacket size (path MTU, Don't Fragment set)[0m
 [32m  ok [0mfull-size 1500-byte packets get through
 
 [1;36mTCP to the same server (connection resets)[0m
-[32m  ok [0mconnected in 0.8 ms and echoed 1024 KiB without a reset
+[32m  ok [0mconnected in 0.2 ms and echoed 1024 KiB without a reset
+
+[1;36mTCP to the host[0m
+[32m  ok [0mgithub.com:443 accepted in 19 ms
 
 [1;36mWeakLink handshake[0m
-[32m  ok [0m127.0.0.1:9300: connected in 0.7 ms
+[32m  ok [0m127.0.0.1:9300: connected in 0.4 ms
 
 [1;31mThis path has a serious problem.[0m
 
 [1mWhat to do[0m
-  1. 8.0% loss makes classic TCP (CUBIC/Reno) crawl, because it reads every loss as
+  1. 4.2% loss makes classic TCP (CUBIC/Reno) crawl, because it reads every loss as
      congestion. Use WeakLink with BBR (default), or TCP BBR.
   2. Bursty loss is typical of weak Wi-Fi or cell signal and interference. Move closer to
      the access point, prefer 5 GHz, or use a cable. FEC fixes short bursts; long ones

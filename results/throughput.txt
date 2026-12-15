@@ -1,0 +1,8 @@
+| benchmark | throughput |
+|---|---|
+| cpu (in-memory, no I/O) | 12.71 Gbit/s per core |
+| cpu, encrypted | 3.75 Gbit/s per core |
+| loopback, tokio + sendmmsg | 1.17 Gbit/s |
+| loopback, tokio, no batching | 1.21 Gbit/s |
+| loopback, epoll loop | 1.50 Gbit/s |
+| loopback, tokio, encrypted | 0.82 Gbit/s |
