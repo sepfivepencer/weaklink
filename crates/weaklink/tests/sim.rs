@@ -278,3 +278,27 @@ fn many_seeds() {
         assert!(o.received == data, "seed {seed}");
     }
 }
+
+#[test]
+fn queue_overflow_is_classified_as_congestion() {
+    // No random loss, but a small bottleneck queue: every loss is a real
+    // congestion loss, and the RTT climbs before it. The classifier must
+    // not call these "random", or loss-tolerant CUBIC would never back off.
+    let data = payload(8 << 20);
+    let mk = |seed| LinkConfig {
+        delay: Duration::from_millis(20),
+        rate_bps: Some(20_000_000),
+        queue_bytes: 30 * 1200,
+        seed,
+        ..Default::default()
+    };
+    let cfg = Config {
+        cc: weaklink::CcAlgo::Cubic,
+        loss_tolerant: true,
+        ..Config::default()
+    };
+    let o = transfer(&data, mk(1), mk(2), cfg);
+    check(&data, &o, "cubic+lt, congestion only");
+    assert!(o.client.congestion_events > 0);
+    assert_eq!(o.client.random_loss_events, 0);
+}
