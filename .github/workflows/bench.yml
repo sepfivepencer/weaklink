@@ -11,6 +11,7 @@ on:
       - "crates/wl-bench/**"
       - "scripts/bench-loss.sh"
       - "scripts/plot_loss.py"
+      - ".github/workflows/bench.yml"
 
 jobs:
   sweep:
@@ -53,3 +54,20 @@ jobs:
         with:
           name: throughput
           path: results/throughput.txt
+
+  doctor:
+    # wl-doctor screenshot with real DNS/UDP/NAT checks from a cloud runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get install -y -q python3-matplotlib
+      - run: ./scripts/doctor-demo.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doctor
+          path: |
+            results/doctor.txt
+            docs/img/wl-doctor.png
