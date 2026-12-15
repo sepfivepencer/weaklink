@@ -3,7 +3,7 @@
 # kernel's netem on loopback. One command, writes results/loss-sweep.csv and
 # docs/img/throughput-vs-loss.png.
 #
-#   sudo -E ./scripts/bench-loss.sh            # Linux, needs root for tc
+#   ./scripts/bench-loss.sh        # Linux; calls sudo for tc/ip/modprobe
 #
 # Env knobs: RATE (default 100mbit), DELAY (one-way on lo, default 20ms => 40ms RTT),
 #            SECS per run (default 10), LOSSES (default "0 0.1 0.5 1 2 5 10 15 20").
@@ -15,22 +15,22 @@ LOSSES=${LOSSES:-"0 0.1 0.5 1 2 5 10 15 20"}
 PORT=9400
 
 cd "$(dirname "$0")/.."
-[ "$(id -u)" = 0 ] || { echo "run as root (sudo -E $0)"; exit 1; }
-modprobe sch_netem 2>/dev/null || true
-modprobe tcp_bbr 2>/dev/null || true
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+$SUDO modprobe sch_netem 2>/dev/null || true
+$SUDO modprobe tcp_bbr 2>/dev/null || true
 cargo build --release -q -p wl-bench
 BIN=target/release/wl-bench
 
 OLD_MTU=$(cat /sys/class/net/lo/mtu)
 cleanup() {
-  tc qdisc del dev lo root 2>/dev/null || true
-  ip link set lo mtu "$OLD_MTU" || true
+  $SUDO tc qdisc del dev lo root 2>/dev/null || true
+  $SUDO ip link set lo mtu "$OLD_MTU" || true
   kill "$SRV" 2>/dev/null || true
 }
 trap cleanup EXIT
 # Loopback MTU is 64 KiB; real paths are 1500. Without this TCP would send
 # 64 KiB segments and one netem drop would lose 45 packets' worth at once.
-ip link set lo mtu 1500
+$SUDO ip link set lo mtu 1500
 
 $BIN serve --listen 127.0.0.1:$PORT 2>/dev/null &
 SRV=$!
@@ -43,7 +43,7 @@ mkdir -p results
 OUT=results/loss-sweep.csv
 echo "loss_pct,algo,goodput_mbit" > "$OUT"
 for loss in $LOSSES; do
-  tc qdisc replace dev lo root netem delay "$DELAY" loss "${loss}%" rate "$RATE" limit 1000
+  $SUDO tc qdisc replace dev lo root netem delay "$DELAY" loss "${loss}%" rate "$RATE" limit 1000
   for algo in $TCP_ALGOS; do
     r=$(timeout $((SECS * 6)) $BIN client --addr 127.0.0.1:$PORT --secs "$SECS" --tcp "$algo" 2>/dev/null || echo "tcp-$algo,0")
     echo "$loss,${r}" | tee -a "$OUT"
@@ -54,7 +54,7 @@ for loss in $LOSSES; do
     echo "$loss,${r}" | tee -a "$OUT"
   done
 done
-tc qdisc del dev lo root 2>/dev/null || true
+$SUDO tc qdisc del dev lo root 2>/dev/null || true
 
 python3 scripts/plot_loss.py "$OUT" docs/img/throughput-vs-loss.png \
   "netem on loopback: ${RATE}, RTT $(( ${DELAY%ms} * 2 )) ms, ${SECS} s per point"

@@ -29,7 +29,7 @@ jobs:
           cat /proc/sys/net/ipv4/tcp_available_congestion_control
       - run: cargo build --release -p wl-bench
       - name: Sweep
-        run: sudo -E env "PATH=$PATH" ./scripts/bench-loss.sh
+        run: ./scripts/bench-loss.sh
       - uses: actions/upload-artifact@v4
         with:
           name: loss-sweep
