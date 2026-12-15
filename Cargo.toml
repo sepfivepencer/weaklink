@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/weaklink", "crates/wl-netsim", "crates/wl-send"]
+members = ["crates/weaklink", "crates/wl-netsim", "crates/wl-send", "crates/wl-bench"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,17 @@
+[package]
+name = "wl-bench"
+description = "Benchmarks for WeakLink: simulated sweeps, real UDP/TCP throughput"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+weaklink = { path = "../weaklink" }
+wl-netsim = { path = "../wl-netsim" }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+libc = "0.2"
