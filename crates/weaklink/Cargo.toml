@@ -1,0 +1,15 @@
+[package]
+name = "weaklink"
+description = "A reliable transport over UDP that stays fast on lossy networks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+
+[dev-dependencies]
+wl-netsim = { path = "../wl-netsim" }
+sha2.workspace = true

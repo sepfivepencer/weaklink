@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/weaklink", "crates/wl-netsim", "crates/wl-send"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/sepfivepencer/weaklink"
+rust-version = "1.85"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+anyhow = "1"
+
+[profile.release]
+debug = 1
