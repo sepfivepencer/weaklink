@@ -19,7 +19,6 @@
 use crate::conn::{CloseReason, Config, Connection, ReadResult, Stats};
 use crate::packet::{Header, MAX_DATAGRAM};
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,11 +57,8 @@ pub struct WlListener {
 }
 
 fn random_conn_id() -> u64 {
-    // std's RandomState is seeded from the OS. Good enough to tell
-    // connections apart; Stage 4 replaces this with a CSPRNG and crypto.
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(Instant::now().elapsed().as_nanos());
-    h.finish()
+    // Unpredictable, so an off-path attacker cannot guess it and inject packets.
+    u64::from_le_bytes(crate::conn::random_bytes())
 }
 
 impl WlStream {

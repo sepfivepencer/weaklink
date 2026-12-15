@@ -181,3 +181,29 @@ async fn udp_migration_mid_transfer() {
     assert_eq!(total, data.len());
     assert_eq!(migrations, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_alive_holds_a_quiet_connection_open() {
+    let cfg = weaklink::Config {
+        idle_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let mut l = WlListener::bind_with("127.0.0.1:0".parse().unwrap(), cfg.clone())
+        .await
+        .unwrap();
+    let addr = l.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut s = l.accept().await.unwrap();
+        let mut b = [0u8; 5];
+        let mut got = 0;
+        while got < 5 {
+            got += s.read(&mut b[got..]).await.unwrap();
+        }
+        b
+    });
+    let mut c = WlStream::connect_with(addr, cfg).await.unwrap();
+    // Four idle timeouts of silence from the application.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    c.write_all(b"hello").await.unwrap();
+    assert_eq!(&server.await.unwrap(), b"hello");
+}

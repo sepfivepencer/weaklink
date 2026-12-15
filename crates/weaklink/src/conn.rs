@@ -40,6 +40,27 @@ pub enum FecMode {
     },
 }
 
+impl std::str::FromStr for FecMode {
+    type Err = String;
+    /// `off`, `adaptive`, or `K,M` such as `16,4`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(FecMode::Off),
+            "adaptive" => Ok(FecMode::Adaptive),
+            km => {
+                let bad = || format!("expected off, adaptive or K,M, got {km:?}");
+                let (k, m) = km.split_once(',').ok_or_else(bad)?;
+                let k: usize = k.trim().parse().map_err(|_| bad())?;
+                let m: usize = m.trim().parse().map_err(|_| bad())?;
+                if k == 0 || k > crate::fec::MAX_K || m == 0 || m > k {
+                    return Err(format!("need 1 <= M <= K <= {}", crate::fec::MAX_K));
+                }
+                Ok(FecMode::Fixed { k, m })
+            }
+        }
+    }
+}
+
 /// Tunables. The defaults are deliberately simple for Stage 1.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -69,6 +90,9 @@ pub struct Config {
     pub packet_threshold: u64,
     /// Give up if nothing arrives for this long.
     pub idle_timeout: Duration,
+    /// Send a PING after `idle_timeout / 3` of silence, so a quiet but
+    /// healthy connection is not timed out (and NAT bindings stay open).
+    pub keep_alive: bool,
 }
 
 impl Default for Config {
@@ -86,6 +110,7 @@ impl Default for Config {
             ack_every: 2,
             packet_threshold: 3,
             idle_timeout: Duration::from_secs(15),
+            keep_alive: true,
         }
     }
 }
@@ -167,7 +192,7 @@ struct PendingPath {
     tries: u32,
 }
 
-pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).expect("OS random number generator");
     b
@@ -276,6 +301,7 @@ pub struct Connection {
     max_data_pending: bool,
 
     last_rx: Instant,
+    last_keep_alive: Option<Instant>,
     stats: Stats,
 }
 
@@ -368,6 +394,7 @@ impl Connection {
             local_max_data: cfg.recv_window,
             max_data_pending: false,
             last_rx: now,
+            last_keep_alive: None,
             stats: Stats::default(),
             cfg,
         }
@@ -994,6 +1021,19 @@ impl Connection {
         Some(base + pto)
     }
 
+    /// Next keep-alive PING, if one is due: only when established and
+    /// nothing is in flight (otherwise the PTO already provokes ACKs).
+    fn keep_alive_deadline(&self) -> Option<Instant> {
+        if !self.cfg.keep_alive || self.state != State::Established || self.bytes_in_flight > 0 {
+            return None;
+        }
+        let since = match self.last_keep_alive {
+            Some(t) => t.max(self.last_rx),
+            None => self.last_rx,
+        };
+        Some(since + self.cfg.idle_timeout / 3)
+    }
+
     /// When should the caller call `handle_timeout` next?
     pub fn poll_timeout(&self) -> Option<Instant> {
         match self.state {
@@ -1009,6 +1049,7 @@ impl Connection {
         });
         [
             idle,
+            self.keep_alive_deadline(),
             recovery,
             self.ack_deadline,
             self.pacer_wakeup,
@@ -1033,6 +1074,10 @@ impl Connection {
             self.close_reason.get_or_insert(CloseReason::TimedOut);
             self.state = State::Closed;
             return;
+        }
+        if self.keep_alive_deadline().is_some_and(|t| now >= t) {
+            self.last_keep_alive = Some(now);
+            self.probes_pending = self.probes_pending.max(1);
         }
         if self.loss_time.is_some_and(|t| now >= t) {
             self.detect_lost(now);
